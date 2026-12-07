@@ -1154,7 +1154,13 @@ def evaluate(
                             count=metric_count,
                         )
 
-                if model_module.output_mode == OutputMode.ELEMENTWISE and ival == 0 and (rank == 0 or rank == "cpu"):
+                # one row per input element (~10^4 for pileup events): only with --loglevel debug
+                if (
+                    model_module.output_mode == OutputMode.ELEMENTWISE
+                    and ival == 0
+                    and (rank == 0 or rank == "cpu")
+                    and logging.getLogger("mlpf").isEnabledFor(logging.DEBUG)
+                ):
                     print_event_table(batch, ytarget, ypred_particles, config)
 
                 if (
@@ -2008,12 +2014,13 @@ def run(
     seed_everything(config.seed + rank_index)
 
     trainable_params, nontrainable_params, table = count_parameters(model)
-    _logger.info(str(table))
-    _logger.info(model)
-    _logger.info(f"Trainable parameters: {trainable_params}")
-    _logger.info(f"Non-trainable parameters: {nontrainable_params}")
-    _logger.info(f"Total parameters: {trainable_params + nontrainable_params}")
-    _logger.info(table.to_string(index=False))
+    if (rank == 0) or (rank == "cpu"):  # the model is the same on every rank
+        _logger.info(str(table))
+        _logger.info(model)
+        _logger.info(f"Trainable parameters: {trainable_params}")
+        _logger.info(f"Non-trainable parameters: {nontrainable_params}")
+        _logger.info(f"Total parameters: {trainable_params + nontrainable_params}")
+        _logger.info(table.to_string(index=False))
 
     if config.train:
         if (rank == 0) or (rank == "cpu"):

@@ -198,6 +198,7 @@ def main():
 
     loglevel = getattr(logging, args.loglevel.upper())
     logging.basicConfig(level=loglevel)
+    logging.getLogger("absl").setLevel(max(loglevel, logging.WARNING))  # tensorflow_datasets logs every dataset it opens
 
     # --- Manually set action flags based on the command, for MLPFConfig.from_spec ---
     cmd = Command(args.command)

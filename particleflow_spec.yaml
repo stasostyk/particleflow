@@ -1897,7 +1897,7 @@ models:
 
   # Same recipe as pyg-colliderml-v1 but on the ~200-pileup dataset (ispu flag carried per
   # target/gen particle)
-  pyg-colliderml-pu200-v1:
+  pyg-colliderml-pu200-v1: &pyg_colliderml_pu200_v1
     <<: *defaults
     dataset: colliderml
     gpu_batch_multiplier: 8
@@ -1939,6 +1939,30 @@ models:
       - name: "colliderml_ttbar_pu200_pf"
         version: "1.5.0"
         splits: ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]
+
+  # HPC workshop exercise (scripts/workshop/multi-node-train.sh): a short pyg-colliderml-pu200-v1 run
+  # on the ColliderML PU200 1.2.0 copy on CINECA Leonardo
+  mlpf-workshop:
+    <<: *pyg_colliderml_pu200_v1
+    num_steps: 300
+    tensorboard_step_freq: 25  # print the loss every 25 steps
+    val_freq: 100
+    checkpoint_freq: 300
+    nvalid: 64
+    ntest: 16
+    num_workers: 6
+    make_plots: false
+    validation_particle_metrics_max_events: 2  # per GPU: matching ~10^4 particles per event is slow
+    train_datasets:
+      physical:
+        batch_size: 1
+        samples: &workshop_samples
+          - {name: colliderml_ttbar_pu200_pf, version: "1.2.0", splits: ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]}
+    validation_datasets:
+      physical:
+        batch_size: 1
+        samples: *workshop_samples
+    test_datasets: *workshop_samples
 
   pyg-colliderml-pu0pu200-groups-v1:
     <<: *pyg_colliderml_v1
