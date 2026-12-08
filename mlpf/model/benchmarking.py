@@ -242,7 +242,11 @@ def host_metrics():
         result["affinity_cpu_count"] = len(process.cpu_affinity())
     except (AttributeError, psutil.Error):
         result["affinity_cpu_count"] = None
-    for child in [process, *process.children(recursive=True)]:
+    try:
+        children = process.children(recursive=True)
+    except psutil.Error:  # /proc is not fully readable on some HPC nodes (e.g. HPC Vega login nodes)
+        children = []
+    for child in [process, *children]:
         try:
             result["rss_bytes"] += child.memory_info().rss
             cpu = child.cpu_times()

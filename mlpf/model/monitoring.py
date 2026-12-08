@@ -133,7 +133,11 @@ def collect_process_memory_metrics():
     child_rss = 0.0
     child_vms = 0.0
     child_count = 0
-    for child in process.children(recursive=True):
+    try:
+        children = process.children(recursive=True)
+    except (psutil.AccessDenied, psutil.NoSuchProcess):  # /proc is not fully readable on some HPC nodes (e.g. HPC Vega login nodes)
+        children = []
+    for child in children:
         try:
             child_mem = child.memory_info()
         except (psutil.AccessDenied, psutil.NoSuchProcess):
