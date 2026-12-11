@@ -280,8 +280,120 @@ def calibrate_fp8_scales(model, run_calibration, margin: float = 1.0) -> dict:
     return {"layers": len(layers), "margin": margin, "amax_by_layer": summary}
 
 
+class Fp8MeanCalibration:
+    """Placed on a layer during calibration: records the per-head mean of V (and K)."""
+
+    def __init__(self):
+        self.sums = None  # (2, heads, head_dim): rows k, v
+        self.count = 0
+
+    def observe(self, q, k, v):
+        current = torch.stack([t.detach().double().sum(dim=0) for t in (k, v)])
+        self.sums = current if self.sums is None else self.sums + current
+        self.count += q.shape[0]
+
+
+@torch.no_grad()
+def fold_fp8_v_centering(model, run_calibration) -> dict:
+    """Subtract a calibrated per-head mean c from V and add it back after attention.
+
+    Exact in real arithmetic (softmax rows sum to one: P(V - c) + c = PV) and free
+    at run time: v_bias -= c and out_bias += W_out c. FP8 benefit: the kernel's
+    low-precision P@V accumulation now sums small centred values instead of a
+    large common offset (that offset otherwise dominates the accumulator).
+    """
+    layers = fp8_attention_layers(model)
+    recorders = []
+    for mha in layers:
+        mha.attention_fp8_scales = Fp8MeanCalibration()
+        recorders.append(mha.attention_fp8_scales)
+    try:
+        run_calibration()
+    finally:
+        for mha in layers:
+            mha.attention_fp8_scales = None
+    norms = []
+    for mha, rec in zip(layers, recorders):
+        if rec.sums is None:
+            raise RuntimeError("V-centering calibration never reached an FP8 attention layer")
+        embed = mha.embed_dim
+        c_v = (rec.sums[1] / rec.count).reshape(embed)  # (heads*head_dim,)
+        bias = mha.in_proj_bias.double()
+        bias[2 * embed:] -= c_v
+        mha.in_proj_bias.copy_(bias.to(mha.in_proj_bias.dtype))
+        out_bias = mha.out_proj.bias.double() + mha.out_proj.weight.double() @ c_v
+        mha.out_proj.bias.copy_(out_bias.to(mha.out_proj.bias.dtype))
+        norms.append(float(c_v.norm()))
+    return {"layers": len(layers), "v_mean_norm_by_layer": norms}
+
+
+def _sequence_ids(cu: torch.Tensor, total: int) -> torch.Tensor:
+    lengths = (cu[1:] - cu[:-1]).long()
+    return torch.repeat_interleave(torch.arange(lengths.numel(), device=cu.device),
+                                   lengths, output_size=total)
+
+
 def _fp8_cast(t: torch.Tensor) -> torch.Tensor:
     return t.clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn).contiguous()
+
+
+def _kv_chunk_plan(cu: torch.Tensor, total: int, max_len: int, chunk: int):
+    """Split every sequence's keys into chunks of <= `chunk` keys, as virtual batches.
+
+    Virtual batch (b, j) = all queries of sequence b against key chunk j of b.
+    Keys stay in place (chunks of b are consecutive in the packed K/V), so only Q
+    is replicated. Everything is computed on the GPU, without a host sync.
+    """
+    n_chunks = -(-max_len // chunk)
+    cu = cu.long()
+    lengths = cu[1:] - cu[:-1]                                    # (B,)
+    j = torch.arange(n_chunks, device=cu.device)
+    k_starts = cu[:-1, None] + torch.minimum(j[None] * chunk, lengths[:, None])
+    cu_k = torch.cat([k_starts.reshape(-1), cu[-1:]]).to(torch.int32)
+    q_starts = n_chunks * cu[:-1, None] + j[None] * lengths[:, None]
+    cu_q = torch.cat([q_starts.reshape(-1), n_chunks * cu[-1:]]).to(torch.int32)
+    valid = j[None] * chunk < lengths[:, None]                    # (B, n_chunks)
+    seq = _sequence_ids(cu, total)                                # (T,)
+    pos_in_seq = torch.arange(total, device=cu.device) - cu[:-1][seq]
+    # Virtual position of (token t, chunk j): n_chunks*cu[b] + j*L_b + r.
+    pos = (n_chunks * cu[:-1][seq] + pos_in_seq)[:, None] + j[None] * lengths[seq][:, None]
+    # Source token of every virtual query row.
+    vseq = torch.repeat_interleave(torch.arange(lengths.numel(), device=cu.device),
+                                   n_chunks * lengths, output_size=n_chunks * total)
+    offset = torch.arange(n_chunks * total, device=cu.device) - n_chunks * cu[:-1][vseq]
+    src = cu[:-1][vseq] + offset % lengths[vseq]
+    return n_chunks, cu_q, cu_k, src, pos, valid[seq]
+
+
+@torch.compiler.disable
+@torch.no_grad()
+def _call_external_split_kv(backend, q, k, v, cu, max_len, chunk, descales=None):
+    """FP8 split-KV attention: short low-precision P@V chains, FP32 LSE combine.
+
+    Same math as one kernel call (exact log-sum-exp merge, as in Flash-Decoding /
+    FA's num_splits), but every tensor-core accumulation chain covers at most
+    `chunk` keys instead of the whole event.
+    """
+    kernel, _ = _get_kernel(backend)
+    total, heads, dim = q.shape
+    n_chunks, cu_q, cu_k, src, pos, valid = _kv_chunk_plan(cu, total, max_len, chunk)
+    q_virtual = q.view(torch.uint8).index_select(0, src).view(q.dtype)
+    extra = {}
+    if descales is not None:
+        extra = dict(zip(_fp8_descale_names(backend),
+                         (d.repeat_interleave(n_chunks, dim=0).contiguous() for d in descales)))
+    with torch.profiler.record_function(f"mlpf_external_{backend}_native_varlen"):
+        out_v, lse_v = kernel(q_virtual, k, v, cu_seqlens_q=cu_q, cu_seqlens_k=cu_k,
+                              max_seqlen_q=max_len, max_seqlen_k=min(chunk, max_len),
+                              causal=False, return_attn_probs=True, **extra)
+    lse = lse_v.t()[pos]                                          # (T, n_chunks, H)
+    lse = torch.where(valid[..., None], lse, float("-inf"))
+    weights = torch.softmax(lse, dim=1)                           # (T, n_chunks, H)
+    out = torch.zeros((total, heads, dim), dtype=torch.float32, device=q.device)
+    for c in range(n_chunks):
+        part = out_v.index_select(0, pos[:, c]).float()
+        out += torch.where(valid[:, c, None, None], part, 0.0) * weights[:, c, :, None]
+    return out
 
 
 @torch.compiler.disable
@@ -308,22 +420,35 @@ def _call_external(backend, q, k, v, cu_q, cu_k, max_q, max_k, descales=None):
     return out
 
 
-def run_packed_attention(backend, dtype, q, k, v, cu_q, cu_k, max_q, max_k, fp8_scales=None):
+def run_packed_attention(backend, dtype, q, k, v, cu_q, cu_k, max_q, max_k, fp8_scales=None,
+                         fp8_options=None):
     """Convert only Q/K/V for the kernel; return the input dtype to the out projection.
 
     FP8: `fp8_scales` is None (plain cast, clamped to the FP8 range), the static
     (q_scale, k_scale, v_scale, q_descale, k_descale, v_descale) tuple from
-    calibrate_fp8_scales, or an Fp8Calibration recorder during calibration.
+    calibrate_fp8_scales, or a calibration recorder during calibration.
+    `fp8_options` (dict, optional): "kv_chunk" (int > 0: split-KV with FP32 combine)
+    and "v_center" ("dynamic": subtract each event's per-head V mean, add it back).
     """
     validate_packed(q, k, v, cu_q, cu_k, max_q, max_k, backend)
     if dtype not in DTYPES:
         raise ValueError(f"Unsupported attention dtype {dtype!r}")
     target_dtype = DTYPES[dtype]
     descales = None
+    v_mean = None
     if dtype == FP8_DTYPE:
+        options = fp8_options or {}
         if backend not in FP8_BACKENDS:
             raise ValueError(f"{backend}: FP8 attention is only supported for {FP8_BACKENDS}")
-        if isinstance(fp8_scales, Fp8Calibration):
+        if options.get("v_center") == "dynamic":
+            # Exact: rows of P sum to one, so P(V - m) + m = PV per event.
+            seq = _sequence_ids(cu_k, v.shape[0])
+            counts = (cu_k[1:] - cu_k[:-1]).to(v.dtype).view(-1, 1, 1)
+            sums = torch.zeros((counts.shape[0],) + v.shape[1:], dtype=v.dtype, device=v.device)
+            v_mean = sums.index_add_(0, seq, v) / counts
+            v_mean = v_mean[seq]
+            v = v - v_mean
+        if isinstance(fp8_scales, (Fp8Calibration, Fp8MeanCalibration)):
             fp8_scales.observe(q, k, v)
             fp8_scales = None
         if fp8_scales is None:
@@ -333,9 +458,16 @@ def run_packed_attention(backend, dtype, q, k, v, cu_q, cu_k, max_q, max_k, fp8_
             q_low, k_low, v_low = _fp8_cast(q * q_scale), _fp8_cast(k * k_scale), _fp8_cast(v * v_scale)
             batch = cu_q.numel() - 1
             descales = tuple(d.expand(batch, -1) for d in (q_descale, k_descale, v_descale))
-    else:
-        q_low = q.to(dtype=target_dtype).contiguous()
-        k_low = k.to(dtype=target_dtype).contiguous()
-        v_low = v.to(dtype=target_dtype).contiguous()
+        chunk = int(options.get("kv_chunk") or 0)
+        if chunk > 0 and max_k > chunk:
+            # Self-attention only (the MLPF layer checks cu_q is cu_k before calling).
+            output = _call_external_split_kv(backend, q_low, k_low, v_low, cu_q, max_q, chunk, descales)
+        else:
+            output = _call_external(backend, q_low, k_low, v_low, cu_q, cu_k, max_q, max_k, descales)
+        output = output.to(q.dtype)
+        return output if v_mean is None else output + v_mean
+    q_low = q.to(dtype=target_dtype).contiguous()
+    k_low = k.to(dtype=target_dtype).contiguous()
+    v_low = v.to(dtype=target_dtype).contiguous()
     output = _call_external(backend, q_low, k_low, v_low, cu_q, cu_k, max_q, max_k, descales)
     return output.to(q.dtype)

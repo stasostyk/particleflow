@@ -39,6 +39,14 @@ class Attention:
     fp8_scaling: str = "none"
     # FP8 only: fold a per-head Hadamard rotation into the projection weights.
     fp8_hadamard: bool = False
+    # FP8 only: split every event's keys into chunks of this many keys (virtual
+    # varlen batches) and merge them with an exact FP32 log-sum-exp combine; 0 = off.
+    # Keeps the FP8 tensor-core P@V accumulation chains short (their precision
+    # loss otherwise grows with the event size).
+    fp8_kv_chunk: int = 0
+    # FP8 only: exact V-mean subtraction. "static" = calibrated per-head mean
+    # folded into the V / out_proj biases (free); "dynamic" = per-event mean.
+    fp8_v_center: str = "none"
 
 
 @dataclass(frozen=True)
@@ -73,6 +81,8 @@ class Variant:
                 ),
                 "fp8_scaling": self.attention.fp8_scaling,
                 "fp8_hadamard": self.attention.fp8_hadamard,
+                "fp8_kv_chunk": self.attention.fp8_kv_chunk,
+                "fp8_v_center": self.attention.fp8_v_center,
             },
             "precision": {"allow_tf32": self.precision.allow_tf32},
             "model_dtype": "float32",
@@ -98,14 +108,16 @@ _REFERENCE = Variant(
 
 def _flash_variant(generation: int, dtype_label: str, dtype: str,
                    fp8_scaling: str = "none", fp8_hadamard: bool = False,
-                   suffix: str = "", extra_notes: str = "") -> Variant:
+                   suffix: str = "", extra_notes: str = "",
+                   fp8_kv_chunk: int = 0, fp8_v_center: str = "none") -> Variant:
     backend = f"fa{generation}"
     return Variant(
         name=f"flash_attention_{generation}_{dtype_label}{suffix}",
         attention=Attention(implementation="SIMPLE", backend=backend,
                             kernel_dtype=dtype, jagged=True, varlen=True,
                             expected_ops=(f"mlpf_external_{backend}_native_varlen",),
-                            fp8_scaling=fp8_scaling, fp8_hadamard=fp8_hadamard),
+                            fp8_scaling=fp8_scaling, fp8_hadamard=fp8_hadamard,
+                            fp8_kv_chunk=fp8_kv_chunk, fp8_v_center=fp8_v_center),
         notes=(f"External FA{generation} native packed-varlen {dtype_label.upper()} kernel only; "
                "full model and all other operations FP32; no backend substitutions"
                + extra_notes)
@@ -123,6 +135,13 @@ _FLASH = (
                    extra_notes="; FP8 static per-head scales, no rotation"),
     _flash_variant(3, "fp8", "float8_e4m3fn", suffix="_clamp",
                    extra_notes="; FP8 plain cast clamped to +/-448, no scales"),
+    # FP8 accuracy fixes (see fp8_diagnose.py): split-KV + exact V-centering.
+    *(_flash_variant(3, "fp8", "float8_e4m3fn", fp8_scaling="static", fp8_kv_chunk=c,
+                     fp8_v_center=vc,
+                     suffix=(f"_kv{c}" if c else "") + {"none": "", "static": "_vcs", "dynamic": "_vcd"}[vc],
+                     extra_notes=f"; FP8 static per-head scales, split-KV chunks of {c or 'all'} keys "
+                                 f"(FP32 LSE combine), V-centering={vc}")
+      for c, vc in ((0, "static"), (0, "dynamic"), (1024, "dynamic"), (4096, "dynamic"))),
     _flash_variant(3, "bf16", "bfloat16"),
     _flash_variant(4, "fp16", "float16"),
     _flash_variant(4, "bf16", "bfloat16"),
@@ -140,7 +159,10 @@ if len(REGISTRY) != len(VARIANTS):
 for _v in VARIANTS:
     if _v.attention.fp8_scaling not in ("none", "static"):
         raise ValueError(f"{_v.name}: fp8_scaling must be 'none' or 'static'")
-    if ((_v.attention.fp8_scaling != "none" or _v.attention.fp8_hadamard)
+    if _v.attention.fp8_v_center not in ("none", "static", "dynamic"):
+        raise ValueError(f"{_v.name}: fp8_v_center must be 'none', 'static' or 'dynamic'")
+    if ((_v.attention.fp8_scaling != "none" or _v.attention.fp8_hadamard
+         or _v.attention.fp8_kv_chunk or _v.attention.fp8_v_center != "none")
             and _v.attention.kernel_dtype != "float8_e4m3fn"):
         raise ValueError(f"{_v.name}: FP8 options require kernel_dtype float8_e4m3fn")
 

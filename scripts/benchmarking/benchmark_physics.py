@@ -71,6 +71,9 @@ def parse_args():
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--plot-only", action="store_true", help="Skip running; regenerate plots from saved data")
     p.add_argument("--skip-plots", action="store_true", help="Run and save data only")
+    p.add_argument("--report-name", default="physics.pdf",
+                   help="Report file name inside <outdir>/physics/ (e.g. with --plot-only and a subset of "
+                        "--variants, to keep the full report)")
     args = p.parse_args()
     if (args.batch_size <= 0 or args.num_events < args.batch_size
             or args.pad_bin_size < 0
@@ -255,6 +258,16 @@ def run_variant(W, torch, OutputMode, variant, settings, config, state, multiple
                           if variant.attention.backend is not None else
                           {"status": REFERENCE, "native_varlen": False})                     # run_job
     model = W.build_model(config, state, variant, device, settings["allow_partial_state"])  # run_job
+    fp8_preparation = None                                                         # run_job
+    if variant.attention.kernel_dtype == W.FP8_DTYPE:
+        # Same as run_job: static scales / rotation / V-centering calibrated on the first
+        # dataset events at B=1 (also part of the evaluation set), on the EAGER model.
+        calibration = W.host_batches(
+            W.make_batches(events[:W.FP8_CALIBRATION_EVENTS], 1, multiple, settings["fixed_seq_len"]),
+            variant, False)
+        fp8_preparation = W.prepare_fp8(model, variant,
+                                        (W.to_gpu(batch, device, False) for batch in calibration),
+                                        device)
     parameter_validation = W.verify_fp32_parameters(model)                         # run_job
     event_isolation_validation = W.verify_external_kernel_event_isolation(         # run_job
         variant, device, int(config.model.attention.num_heads), int(config.model.attention.head_dim))
@@ -310,6 +323,7 @@ def run_variant(W, torch, OutputMode, variant, settings, config, state, multiple
         "padded_shapes": sorted({tuple(int(s) for s in b[0].shape) for b in batches}),
         "pad_multiple": multiple, "output_mode": str(getattr(eager_model, "output_mode", None)),
         "backend_validation": backend_validation,
+        "fp8_preparation": fp8_preparation,
         "fp32_parameter_validation": parameter_validation,
         "fp32_execution_validation": dtype_validation,
         "event_isolation_validation": event_isolation_validation,
@@ -610,7 +624,7 @@ def main():
         for name, m in report["vs_ref"].items():
             print(f"{name:>24}: jets={len(report['flat'][name]['pt'])} matched={m['angular_recall']:.3f} "
                   f"median={m['med']:.4f} IQR={m['iqr']:.4f}  (vs {REFERENCE})", flush=True)
-        plot_report(report, args.variants, root / "physics.pdf")
+        plot_report(report, args.variants, root / args.report_name)
 
 
 if __name__ == "__main__":

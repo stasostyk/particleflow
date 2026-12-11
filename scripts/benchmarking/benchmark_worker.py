@@ -354,21 +354,34 @@ def prepare_fp8(model, variant: Variant, calibration_inputs, device) -> dict | N
     spec = variant.attention
     if spec.kernel_dtype != FP8_DTYPE:
         return None
-    from attention_backends import apply_hadamard_rotation, calibrate_fp8_scales
-    report: dict[str, Any] = {"scaling": spec.fp8_scaling, "hadamard": spec.fp8_hadamard}
+    from attention_backends import (apply_hadamard_rotation, calibrate_fp8_scales,
+                                    fold_fp8_v_centering, fp8_attention_layers)
+    report: dict[str, Any] = {"scaling": spec.fp8_scaling, "hadamard": spec.fp8_hadamard,
+                              "kv_chunk": spec.fp8_kv_chunk, "v_center": spec.fp8_v_center}
+    options = {"kv_chunk": spec.fp8_kv_chunk,
+               "v_center": "dynamic" if spec.fp8_v_center == "dynamic" else "none"}
+    for mha in fp8_attention_layers(model):
+        mha.attention_fp8_options = options
     if spec.fp8_hadamard:
         report["rotated_layers"] = apply_hadamard_rotation(model)
-    if spec.fp8_scaling == "static":
+    # Materialised once: static V-centering and scale calibration both iterate it.
+    calibration_inputs = list(calibration_inputs) if (
+        spec.fp8_scaling == "static" or spec.fp8_v_center == "static") else ()
+    seen = 0
+
+    def run():
+        nonlocal seen
         seen = 0
+        with torch.inference_mode():
+            for x, mask in calibration_inputs:
+                forward(model, variant, x, mask)
+                seen += 1
+        torch.cuda.synchronize(device)
 
-        def run():
-            nonlocal seen
-            with torch.inference_mode():
-                for x, mask in calibration_inputs:
-                    forward(model, variant, x, mask)
-                    seen += 1
-            torch.cuda.synchronize(device)
-
+    if spec.fp8_v_center == "static":
+        # Before the scales: those are then calibrated on the centred V.
+        report["v_centering"] = fold_fp8_v_centering(model, run)
+    if spec.fp8_scaling == "static":
         report["calibration"] = calibrate_fp8_scales(model, run, FP8_CALIBRATION_MARGIN)
         report["calibration_events"] = seen
     print(f"  FP8 setup: scaling={spec.fp8_scaling}, hadamard={spec.fp8_hadamard}"

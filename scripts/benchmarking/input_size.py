@@ -35,6 +35,12 @@ The PDF has four charts (reference variant not plotted):
 * Accuracy: mean per-event, element-weighted MAE across ID/momentum/PU heads,
   with 95% Student-t confidence intervals over the MAE events.
 
+With --real-pool (see extract_real_pool.py / real_event_sampler.py) each event of
+size S is a random S-element subset of one real ColliderML event (tracks before
+clusters, all real elements); sizes above the largest stored event resample
+tracks and clusters from the whole pool. Without it, every feature is N(0,1),
+which gives no valid element type and hence identical tokens in the backbone.
+
 Inputs are always generated as FP32; any lower precision is applied by the
 variant/worker itself. With no warmup, first-use/torch.compile startup affects
 the first events of each size. Before the sweep, each process runs the same
@@ -66,6 +72,7 @@ VARIANT_NAMES = (
     "flash_attention_3_fp8_clamp_compiled",    # FP8: plain clamped cast
     "flash_attention_3_fp8_static_compiled",   # FP8: static per-head scales
     "flash_attention_3_fp8_compiled",          # FP8: static scales + Hadamard
+    "flash_attention_3_fp8_vcs_compiled",      # FP8: static scales + static V-centering
 )
 
 MIN_EVENT_SIZE = 100    # Minimum number of real input elements
@@ -95,6 +102,7 @@ class RunSettings:
     num_events: int
     mae_events: int
     chunk_events: int
+    real_pool: Path | None = None  # extract_real_pool.py file; None = Gaussian inputs
 
 
 @dataclass(frozen=True)
@@ -132,6 +140,10 @@ def reference_path(directory: Path, size: int) -> Path:
     return directory / f"reference_size_{size:06d}.pt"
 
 
+# Set once per worker process from RunSettings.real_pool (RealEventPool or None).
+_REAL_POOL = None
+
+
 class EventStream:
     """Deterministic synthetic B=1 events of one size, generated on the GPU.
 
@@ -163,7 +175,10 @@ class EventStream:
         events = []
         for j in range(count):
             x = self.buffer[j]
-            x[0, :self.size].normal_(generator=self.generator)
+            if _REAL_POOL is not None:
+                x[0, :self.size] = _REAL_POOL.sample(self.size, self.generator)
+            else:
+                x[0, :self.size].normal_(generator=self.generator)
             mask = self.mask
             if self.transform is not None:
                 x, mask = self.transform(x, mask)
@@ -288,6 +303,13 @@ def benchmark_variant(name: str, sizes: tuple[int, ...], settings: RunSettings,
         raise RuntimeError("This benchmark requires CUDA and an NVIDIA GPU")
     device = torch.device(DEVICE)
     torch.cuda.set_device(device)
+    global _REAL_POOL
+    if settings.real_pool is not None:
+        from real_event_sampler import RealEventPool
+        _REAL_POOL = RealEventPool(settings.real_pool, device)
+        print(f"{name}: real-element inputs from {settings.real_pool} "
+              f"({len(_REAL_POOL.lengths)} events, largest {_REAL_POOL.max_length}; "
+              f"larger sizes use pooled resampling)", flush=True)
     variant = get_variant(name)
     torch.manual_seed(SEED)
     if tuple(HEADS) != HEAD_NAMES:
@@ -449,7 +471,7 @@ def benchmark_variant(name: str, sizes: tuple[int, ...], settings: RunSettings,
 
 
 def plot_pdf(rows: list[Measurement], names: tuple[str, ...], reference: str,
-             path: Path) -> None:
+             path: Path, title: str | None = None, subtitle: str | None = None) -> None:
     """Plot throughput, mean latency, p95 latency and MAE on one page."""
     import matplotlib
     matplotlib.use("Agg")
@@ -507,11 +529,11 @@ def plot_pdf(rows: list[Measurement], names: tuple[str, ...], reference: str,
         ax.margins(y=0.08)
     ax_mae.set_ylim(bottom=0)
 
-    fig.suptitle("MLPF  |  Single-event inference scaling", fontsize=18,
+    fig.suptitle(title or "MLPF  |  Single-event inference scaling", fontsize=18,
                  fontweight="bold", y=0.965)
     fig.text(0.5, 0.918,
-             f"{rows[0].gpu}  |  batch size 1  |  {rows[0].num_events} timed events/size  |  "
-             f"MAE on {rows[0].mae_events} events/size  |  no warmup",
+             subtitle or (f"{rows[0].gpu}  |  batch size 1  |  {rows[0].num_events} timed events/size  |  "
+                          f"MAE on {rows[0].mae_events} events/size  |  no warmup"),
              ha="center", fontsize=11, color="#566273")
     handles, labels = ax_rate.get_legend_handles_labels()
     fig.legend(handles, labels, loc="lower center", bbox_to_anchor=(0.5, 0.09),
@@ -549,6 +571,10 @@ def main() -> None:
                              "(default: 100; min: 2; ignored with --load-reference)")
     parser.add_argument("--chunk-events", type=int, default=256,
                         help="Events kept on the GPU at once during timing (default: 256)")
+    parser.add_argument("--real-pool", type=Path, default=None,
+                        help="Build each event from REAL ColliderML elements stored by "
+                             "extract_real_pool.py (default: Gaussian N(0,1) inputs). "
+                             "References must be computed with the same pool.")
     reference_io = parser.add_mutually_exclusive_group()
     reference_io.add_argument("--save-reference", type=Path, metavar="DIR",
                               help="Compute the FP32 reference and save it to DIR for reuse")
@@ -572,6 +598,8 @@ def main() -> None:
             parser.error(f"Model file not found: {model_path}")
     if args.output_pdf.resolve() in {args.model_kwargs.resolve(), args.checkpoint.resolve()}:
         parser.error("--output-pdf must not overwrite a model file")
+    if args.real_pool is not None and not args.real_pool.is_file():
+        parser.error(f"--real-pool file not found: {args.real_pool}")
     if args.load_reference is not None and not args.load_reference.is_dir():
         parser.error(f"--load-reference directory not found: {args.load_reference}")
 
@@ -584,7 +612,7 @@ def main() -> None:
         parser.error("VARIANT_NAMES must include at least one non-reference variant")
     sizes = event_sizes()
     settings = RunSettings(args.model_kwargs, args.checkpoint, args.pad_bin_size,
-                           args.num_events, args.mae_events, args.chunk_events)
+                           args.num_events, args.mae_events, args.chunk_events, args.real_pool)
     print(f"Reference (untimed): {args.reference} | sizes: {sizes} | GPU: {DEVICE}", flush=True)
     print(f"Measured variants: {', '.join(names)} | timed events/size: {args.num_events} | "
           f"chunk: {args.chunk_events}", flush=True)

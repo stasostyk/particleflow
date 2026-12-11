@@ -60,9 +60,9 @@ uv run --project envs/ort-gh200 --no-sync \
     python scripts/benchmarking/benchmark.py \
     --checkpoint "$CKPT" \
     --data-dir "$DATA_DIR" \
-    --dataset dataset \
-    --num-events 500 \
-    --outdir test_fp8_uncompiled \
+    --dataset small \
+    --num-events 100 \
+    --outdir test_fp8_speedup \
     --model-kwargs "$KWRGS" \
     --allow-partial-state \
     --warmup-iters 1 \
@@ -72,7 +72,6 @@ uv run --project envs/ort-gh200 --no-sync \
     --pad-bin-size 8 \
     --compile-mode default \
     --warmup-seq-len 15000 \
-    --variants flash_attention_3_fp16 flash_attention_3_fp8 \
-    --reuse-reference reference-small-100.pt \
+    --variants flash_attention_3_fp16_compiled flash_attention_3_fp8_compiled \
+    --save-reference reference-small.pt \
     --compile-dynamic true
-4

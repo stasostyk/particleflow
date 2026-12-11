@@ -63,4 +63,4 @@ uv run --project envs/ort-gh200 --no-sync python scripts/benchmarking/input_size
     --reference fp32_efficient \
     --output-pdf input_size_fixed5.pdf \
     --num-events 3000 \
-    --load-reference /nobackup/proj/disk/ehpc-ben-2026b12-038/shared/colliderml/references
+    --save-reference /nobackup/proj/disk/ehpc-ben-2026b12-038/shared/colliderml/references
