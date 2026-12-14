@@ -435,7 +435,10 @@ def main():
                 ("status", "system", "dispatch_verification", "compiled_dispatch_verification", "telemetry", "compiled", "dataset_fingerprint_sha256", "input_lengths", "error")
             }
             previous = report["worker_metadata"].get(args.reference, {})
-            if name != args.reference and previous.get("dataset_fingerprint_sha256"):
+            # A worker that failed before loading data reports no fingerprint;
+            # let the return-code check below report its actual error instead.
+            if (name != args.reference and previous.get("dataset_fingerprint_sha256")
+                    and payload.get("dataset_fingerprint_sha256")):
                 if (previous["dataset_fingerprint_sha256"] !=
                         payload.get("dataset_fingerprint_sha256")):
                     report["status"] = "failed"

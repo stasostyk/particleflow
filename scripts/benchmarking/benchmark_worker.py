@@ -46,7 +46,7 @@ MIB = 1024 * 1024
 
 HEADS = {"id": 1, "momentum": 2, "pu": 3}
 MODES = ("e2e", "gpu_only")
-FULL_FP16 = True
+FULL_FP16 = False
 # MODES = ("gpu_only")
 
 def _fp16(variant) -> bool:
@@ -312,6 +312,23 @@ def verify_external_kernel_event_isolation(variant, device, num_heads, head_dim)
             "modified_event": 1, "unmodified_events_unchanged": True}
 
 
+def verify_external_kernel_accuracy(variant, device, num_heads, head_dim):
+    """Profiler-independent numerical check of the external kernel vs FP32 SDPA.
+
+    Runs even with FULL_FP16: it exercises only the attention kernel, so it is
+    the check that catches a kernel that launches (or not) but computes garbage.
+    """
+    if variant.attention.backend is None:
+        return None
+    from attention_backends import numerical_self_test
+    result = numerical_self_test(variant.attention.backend, variant.attention.kernel_dtype,
+                                 device, num_heads, head_dim)
+    worst = result["worst_event"]
+    print(f"  {variant.name}: kernel self-test vs FP32 SDPA: worst cosine={worst['cosine']:.6f} "
+          f"(len={worst['length']}, max|err|={worst['max_abs_err']:.3e})", flush=True)
+    return result
+
+
 def attention_context(variant: Variant):
     name = variant.attention.sdpa_backend
     if name is None:
@@ -516,6 +533,67 @@ def profile_forward(model, variant, batch, device, pinned, trace_path: Path | No
     }, keys
 
 
+def profiled_forward_checked(model, variant, x, mask, device, patterns, context: str,
+                             validate: bool = True):
+    """Forward under the profiler and check which attention kernel ran.
+
+    Requires the expected_ops scope; for external backends also a recorded CUDA
+    attention kernel and no PyTorch SDPA op. CUPTI can miss kernel records, so a
+    missing match is retried up to KERNEL_CHECK_ATTEMPTS profiled forwards. If
+    the Sage attention kernel itself is still not recorded but SageAttention's
+    own quantize/layout kernels are, the check passes with a warning and
+    attention_kernel_observed=False. Returns (pred, info).
+    """
+    from torch.profiler import ProfilerActivity, profile
+    from attention_backends import (COMMON_KERNEL_RX, KERNEL_CHECK_ATTEMPTS,
+                                    PYTORCH_SDPA_RX, match_external_kernels)
+    backend = variant.attention.backend
+    external = backend is not None
+    for attempt in range(1, KERNEL_CHECK_ATTEMPTS + 1):
+        with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
+                     acc_events=True) as prof:
+            pred = forward(model, variant, x, mask)
+            if validate:
+                validate_predictions_fp32(pred, mask, variant.name)
+            torch.cuda.synchronize(device)  # Flush CUDA activity so kernel names are recorded.
+        keys = profiler_keys(prof)
+        observed = [k for k in keys if any(re.search(rx, k, flags=re.I) for rx in patterns)]
+        cuda_names = sorted({e.name for e in prof.events()
+                             if "CUDA" in str(getattr(e, "device_type", "")).upper()})
+        attention, library = (match_external_kernels(backend, cuda_names)
+                              if external else ([], []))
+        if external and any(re.search(PYTORCH_SDPA_RX, k, re.I) for k in keys):
+            raise RuntimeError(f"{variant.name}: unexpected PyTorch SDPA flash/efficient op "
+                               f"with external backend {backend} ({context})")
+        if (not patterns or observed) and (not external or attention):
+            break
+        if attempt < KERNEL_CHECK_ATTEMPTS:
+            print(f"WARNING: {variant.name}: profiler attempt {attempt}/{KERNEL_CHECK_ATTEMPTS} "
+                  f"did not record the expected {'scope' if patterns and not observed else 'kernel'} "
+                  f"({context}); retrying", flush=True)
+    if patterns and not observed:
+        nearby = [k for k in keys if any(t in k.lower() for t in ("attn", "flash", "attention", "sdpa"))]
+        raise RuntimeError(
+            f"{variant.name}: no required kernel op {list(patterns)} ({context}) after "
+            f"{KERNEL_CHECK_ATTEMPTS} profiled attempts. Nearby profiler ops: {nearby[:30]}. "
+            "No SDPA fallback accepted.")
+    attention_observed = bool(attention) if external else None
+    if external and not attention:
+        if not library:
+            raise RuntimeError(
+                f"{variant.name}: external {backend} scope executed ({context}), but no "
+                f"identifiable CUDA attention kernel launched in {KERNEL_CHECK_ATTEMPTS} profiled "
+                f"attempts. CUDA activity except PyTorch/cuBLAS: "
+                f"{[n for n in cuda_names if not re.search(COMMON_KERNEL_RX, n)]}")
+        print(f"WARNING: {variant.name}: {backend} attention kernel not recorded by the profiler "
+              f"({context}); accepting SageAttention library kernels {library[:6]} as evidence",
+              flush=True)
+    return pred, {"matched_ops": observed, "matched_cuda_kernels": attention[:25],
+                  "library_cuda_kernels": library[:25],
+                  "attention_kernel_observed": attention_observed,
+                  "profiler_attempts": attempt, "cuda_kernels_sample": cuda_names[:25]}
+
+
 def verify_dispatch(model, variant, input_dim: int, seq_len: int, device,
                     expected_ops: tuple[str, ...] | None = None):
     """Verify backend on synthetic data; for varlen, unequal B=3 segments are mandatory."""
@@ -528,7 +606,6 @@ def verify_dispatch(model, variant, input_dim: int, seq_len: int, device,
     lengths = ([seq_len, max(2, seq_len // 2), 1]
                if variant.attention.varlen else None)
     # Use a verification-specific B=3 mask to prove segmented varlen dispatch.
-    from torch.profiler import ProfilerActivity, profile
     x, mask = synthetic_batch(shape, variant, device, lengths=lengths)
     packed_validation = (verify_packed_offsets(mask, variant.attention.backend)
                          if variant.attention.backend is not None else None)
@@ -536,41 +613,10 @@ def verify_dispatch(model, variant, input_dim: int, seq_len: int, device,
         pred = forward(model, variant, x, mask)
         validate_predictions_fp32(pred, mask, variant.name)
         torch.cuda.synchronize(device)
-        with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
-                     acc_events=True) as prof:
-            pred = forward(model, variant, x, mask)
-            validate_predictions_fp32(pred, mask, variant.name)
-            torch.cuda.synchronize(device)
-    keys = profiler_keys(prof)
-    observed = [k for k in keys if any(re.search(regex, k, flags=re.I)
-                for regex in patterns)]
-    if not observed:
-        nearby = [k for k in keys if any(t in k.lower() for t in ("attn", "flash", "attention"))]
-        raise RuntimeError(
-            f"{variant.name}: no required kernel op {patterns} on synthetic "
-            f"shape {shape}. Nearby profiler ops: {nearby[:30]}. No SDPA fallback accepted.")
-    cuda_names = sorted({e.name for e in prof.events()
-                         if "CUDA" in str(getattr(e, "device_type", "")).upper()})
-    external = variant.attention.backend is not None
-    if external:
-        # Actual launched GPU attention kernel (not only CPU record_function).
-        # These external implementations name their CUDA kernel with flash/fmha
-        # or CuTe; assert a kernel launch rather than accepting only the scope.
-        flash_kernels = [name for name in cuda_names if re.search(
-            r"flash|fmha|cute|cutlass.*attn|attention.*fwd", name, re.I)]
-        if not flash_kernels:
-            raise RuntimeError(
-                f"{variant.name}: external {variant.attention.backend} scope executed, "
-                f"but no identifiable CUDA attention kernel launched. CUDA sample: {cuda_names[:25]}")
-        if any(re.search(r"scaled_dot_product_flash_attention|efficient_attention_forward", k, re.I)
-               for k in keys):
-            raise RuntimeError(f"{variant.name}: unexpected PyTorch SDPA flash/efficient op with external backend")
-    else:
-        flash_kernels = []
+        _, info = profiled_forward_checked(model, variant, x, mask, device, patterns,
+                                           context=f"synthetic shape {shape}")
     del x, mask
-    return {"status": "verified", "matched_ops": observed,
-            "matched_cuda_kernels": flash_kernels[:25],
-            "cuda_kernels_sample": cuda_names[:25],
+    return {"status": "verified", **info,
             "packed_boundaries": packed_validation,
             "verification_shape": list(shape), "unequal_lengths": lengths}
 
@@ -1094,6 +1140,11 @@ def run_job(job: dict[str, Any], variant_name: str, output: Path):
     event_isolation_validation = verify_external_kernel_event_isolation(
         variant, device, int(config.model.attention.num_heads),
         int(config.model.attention.head_dim))
+    kernel_accuracy_validation = verify_external_kernel_accuracy(
+        variant, device, int(config.model.attention.num_heads),
+        int(config.model.attention.head_dim))
+    import attention_backends as _ab
+    _ab.SHORT_EVENT_FALLBACKS.clear()  # count only real-data calls from here on
     del state
     warm_len = settings["warmup_seq_len"]
     if multiple:
@@ -1136,6 +1187,7 @@ def run_job(job: dict[str, Any], variant_name: str, output: Path):
         "fp32_parameter_validation": parameter_validation,
         "fp32_execution_validation": dtype_validation,
         "event_isolation_validation": event_isolation_validation,
+        "kernel_accuracy_validation": kernel_accuracy_validation,
         "compiled": compiled, "compile_mode": compile_mode if compiled else None,
         "compile_dynamic": settings.get("compile_dynamic", "auto") if compiled else None,
         "pad_multiple": multiple,
@@ -1280,6 +1332,10 @@ def run_job(job: dict[str, Any], variant_name: str, output: Path):
                 result["telemetry"]["available"] = False
             sampler.close()
     result["status"] = "complete"
+    result["short_event_fallbacks"] = dict(_ab.SHORT_EVENT_FALLBACKS)
+    if _ab.SHORT_EVENT_FALLBACKS:
+        print(f"  {variant_name}: short events (<{_ab.SM80_CUDA_MIN_TOKENS} tokens) on the "
+              f"Triton INT8/FP16 kernel: {_ab.SHORT_EVENT_FALLBACKS}", flush=True)
     atomic_json(result, output)
     print(f"[WORKER] {variant_name} finished", flush=True)
 

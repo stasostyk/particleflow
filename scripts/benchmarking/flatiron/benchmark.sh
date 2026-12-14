@@ -51,5 +51,5 @@ uv run --project envs/ort-gpu --no-sync python scripts/benchmarking/benchmark.py
     --pad-bin-size 8 \
     --compile-mode default \
     --warmup-seq-len 20000 \
-    --variants fp16_flash bf16_flash \
+    --variants flash_attention_2_fp16 flash_attention_2_bf16 \
     --compile

@@ -28,9 +28,6 @@ from benchmark_variants import REGISTRY
 REQUIRED = ("cls_id", "pt", "eta", "phi", "energy")
 N_BOOTSTRAP = 200  # Resamples for the median and IQR/median uncertainties on the binned-response page.
 REFERENCE = "fp32_efficient"  # Hardcoded reference. The worker never compiles it, even with --compile.
-# Same patterns benchmark_worker.verify_dispatch applies to external FlashAttention backends.
-EXTERNAL_KERNEL_RX = r"flash|fmha|cute|cutlass.*attn|attention.*fwd"
-PYTORCH_SDPA_RX = r"scaled_dot_product_flash_attention|efficient_attention_forward"
 
 
 def parse_args():
@@ -212,29 +209,13 @@ def checked_forward(torch, W, model, variant, x, mask, device, patterns):
     external = variant.attention.backend is not None
     if not patterns and not external:
         return W.forward(model, variant, x, mask), []
-    from torch.profiler import ProfilerActivity, profile
-    with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA], acc_events=True) as prof:
-        out = W.forward(model, variant, x, mask)
-        torch.cuda.synchronize(device)  # Flush CUDA activity so kernel names are recorded.
-    keys = W.profiler_keys(prof)
-    observed = [k for k in keys if any(re.search(rx, k, flags=re.I) for rx in patterns)]
-    if patterns and not observed:
-        nearby = [k for k in keys if any(t in k.lower() for t in ("attn", "flash", "attention", "sdpa"))]
-        raise RuntimeError(f"{variant.name}: expected kernel {list(patterns)} did NOT run on real batch "
-                           f"{tuple(x.shape)}. Attention-like ops seen: {nearby[:30]}")
-    if external:
-        cuda_names = sorted({e.name for e in prof.events()
-                             if "CUDA" in str(getattr(e, "device_type", "")).upper()})
-        kernels = [n for n in cuda_names if re.search(EXTERNAL_KERNEL_RX, n, re.I)]
-        if not kernels:
-            raise RuntimeError(f"{variant.name}: external {variant.attention.backend} scope ran on real batch "
-                               f"{tuple(x.shape)} but no identifiable CUDA attention kernel launched. "
-                               f"CUDA sample: {cuda_names[:25]}")
-        if any(re.search(PYTORCH_SDPA_RX, k, re.I) for k in keys):
-            raise RuntimeError(f"{variant.name}: unexpected PyTorch SDPA flash/efficient op with external "
-                               f"backend {variant.attention.backend} on real batch {tuple(x.shape)}")
-        observed = observed + [f"cuda:{k}" for k in kernels[:8]]
-    return out, observed
+    # Shared worker check: retries the profiled forward if CUPTI misses the kernel,
+    # and for Sage accepts SageAttention's library kernels as looser evidence.
+    out, info = W.profiled_forward_checked(model, variant, x, mask, device, patterns,
+                                           context=f"real batch {tuple(x.shape)}",
+                                           validate=False)
+    kernels = info["matched_cuda_kernels"] or info["library_cuda_kernels"]
+    return out, info["matched_ops"] + [f"cuda:{k}" for k in kernels[:8]]
 
 
 # ----------------------------------------------------------------------------- running
@@ -258,6 +239,10 @@ def run_variant(W, torch, OutputMode, variant, settings, config, state, multiple
     parameter_validation = W.verify_fp32_parameters(model)                         # run_job
     event_isolation_validation = W.verify_external_kernel_event_isolation(         # run_job
         variant, device, int(config.model.attention.num_heads), int(config.model.attention.head_dim))
+    kernel_accuracy_validation = W.verify_external_kernel_accuracy(               # run_job
+        variant, device, int(config.model.attention.num_heads), int(config.model.attention.head_dim))
+    import attention_backends as _ab
+    _ab.SHORT_EVENT_FALLBACKS.clear()  # count only real-data calls from here on
     warm_len = settings["warmup_seq_len"]                                          # run_job
     if multiple:
         warm_len = (warm_len + multiple - 1) // multiple * multiple
@@ -313,6 +298,8 @@ def run_variant(W, torch, OutputMode, variant, settings, config, state, multiple
         "fp32_parameter_validation": parameter_validation,
         "fp32_execution_validation": dtype_validation,
         "event_isolation_validation": event_isolation_validation,
+        "kernel_accuracy_validation": kernel_accuracy_validation,
+        "short_event_fallbacks": dict(_ab.SHORT_EVENT_FALLBACKS),
         "dispatch_verification": dispatch_verification,
         "kernel_check": {"status": "verified" if patterns else "unchecked", "patterns": list(patterns),
                          "batches_checked": len(batches) if patterns else 0, "matched_ops": sorted(matched_ops)},
