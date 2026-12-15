@@ -323,7 +323,9 @@ def run_all(args, settings, data_dir: Path):
         raise RuntimeError("A CUDA-enabled PyTorch build and an NVIDIA GPU are required")
     device = torch.device(settings["device"])
     config, state, multiple = W.load_config_and_state(settings)                    # run_job
-    events = W.load_events(settings, config.input_dim)                             # run_job
+    events = W.load_events(settings, config.input_dim, config)
+    if config.uses_full_datasets():
+        W.SYNTHETIC_ROWS = W.torch.cat(events[:8]).contiguous()                             # run_job
     fingerprint = W.event_fingerprint(events)                                      # run_job
     common = {"dataset_fingerprint_sha256": fingerprint, "num_events": len(events),
               "dataset": settings["dataset"], "split": settings["split"]}
