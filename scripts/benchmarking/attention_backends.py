@@ -54,7 +54,8 @@ import torch
 
 # backend -> (distribution, module, *supported compute capabilities)
 BACKENDS = {
-    "fa2": ("flash-attn", "flash_attn", (8, 0), (9, 0)),
+    # flash-attn 2.8.3 ships SM80, SM90, SM100 and SM120 code; SM86 and SM89 run the SM80 code.
+    "fa2": ("flash-attn", "flash_attn", (8, 0), (8, 6), (8, 9), (9, 0), (10, 0), (12, 0)),
     "fa3": ("flash-attn-3", "flash_attn_3.flash_attn_interface", (9, 0)),
     "fa4": ("flash-attn-4", "flash_attn.cute", (10, 0)),
     "sa2_fp16pv": ("sageattention", "sageattention", (8, 0), (8, 6)),
