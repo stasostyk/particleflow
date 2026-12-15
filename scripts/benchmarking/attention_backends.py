@@ -509,6 +509,7 @@ def numerical_self_test(backend: str, dtype: str, device: torch.device, num_head
     with FP32 torch SDPA. Raises if any event is non-finite or below min_cosine.
     """
     import torch.nn.functional as F
+    from torch.nn.attention import SDPBackend, sdpa_kernel
     generator = torch.Generator(device=device).manual_seed(4242)
     offsets = [0]
     for n in lengths:
@@ -521,8 +522,11 @@ def numerical_self_test(backend: str, dtype: str, device: torch.device, num_head
         torch.cuda.synchronize(device)
         per_event = []
         for n, s, e in zip(lengths, offsets[:-1], offsets[1:]):
-            ref = F.scaled_dot_product_attention(
-                *(t[s:e].transpose(0, 1) for t in (q, k, v))).transpose(0, 1)
+            # Memory-efficient SDPA (needs a 4D input): the math fallback allocates
+            # an n x n matrix per head, 24 GB at 20k tokens (OOM on a 24 GB GPU).
+            with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
+                ref = F.scaled_dot_product_attention(
+                    *(t[s:e].transpose(0, 1).unsqueeze(0) for t in (q, k, v)))[0].transpose(0, 1)
             got = out[s:e]
             cos = F.cosine_similarity(got.flatten().double(), ref.flatten().double(), dim=0).item()
             per_event.append({"length": n, "cosine": cos,
