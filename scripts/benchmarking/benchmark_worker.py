@@ -50,11 +50,60 @@ HEADS = {"id": 1, "momentum": 2, "pu": 3}
 # differences; the permutation-invariant physics comparison is the real test.
 SET_OUTPUT = False
 MODES = ("e2e", "gpu_only")
+# Global override: run EVERY external-attention variant with the whole model cast to
+# FP16. Normally leave False and choose per variant (*_model / *_autocast names).
 FULL_FP16 = False
 # MODES = ("gpu_only")
 
-def _fp16(variant) -> bool:
-    return FULL_FP16 and variant.attention.backend is not None # keep baseline reference in fp32
+def model_precision(variant) -> tuple[torch.dtype, bool]:
+    """(dtype, autocast) of everything outside the attention kernel; the reference stays FP32."""
+    if variant.attention.backend is None:
+        return torch.float32, False
+    if FULL_FP16:
+        return torch.float16, False
+    return getattr(torch, variant.precision.model_dtype), variant.precision.autocast
+
+
+# Module paths of the parts a lowered variant can keep in FP32 (Precision.keep_fp32).
+# First names: elementwise models; set_decoder.*: set-output models. Missing ones are skipped.
+FP32_PARTS = {
+    "cls": ("nn_binary_particle", "nn_pid", "set_decoder.presence_head", "set_decoder.pid_head"),
+    "reg": ("nn_pt", "nn_eta", "nn_sin_phi", "nn_cos_phi", "nn_energy",
+            "set_decoder.scale_head", "set_decoder.momentum_head",
+            "set_decoder.reference_delta_heads", "set_decoder.tracker_momentum_head"),
+    "encoder": ("nn0", "_nn0_id", "_nn0_reg"),
+}
+
+
+def fp32_modules(model, variant) -> dict[str, torch.nn.Module]:
+    """{path: module} kept in FP32; fails if a requested part does not exist in this model."""
+    modules, found = dict(model.named_modules()), {}
+    for part in variant.precision.keep_fp32:
+        hits = {p: modules[p] for p in FP32_PARTS[part] if p in modules}
+        if not hits:
+            raise ValueError(f"{variant.name}: model has no modules for FP32 part {part!r}")
+        found.update(hits)
+    return found
+
+
+def run_in_fp32(module: torch.nn.Module) -> None:
+    """Run module.forward outside autocast with floating tensor inputs cast to FP32."""
+    if isinstance(module, torch.nn.ModuleList):  # Has no forward; its elements are called.
+        for child in module:
+            run_in_fp32(child)
+        return
+    original = module.forward
+
+    def forward(*args, **kwargs):
+        args = tuple(a.float() if isinstance(a, torch.Tensor) and a.is_floating_point() else a
+                     for a in args)
+        with torch.autocast("cuda", enabled=False):
+            return original(*args, **kwargs)
+    module.forward = forward
+
+
+def _lowered(variant) -> bool:
+    return model_precision(variant)[0] != torch.float32
 
 def atomic_json(obj: dict[str, Any], path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -171,33 +220,69 @@ def build_model(config: Any, state: dict, variant: Variant, device: torch.device
     if spec.backend is not None:
         layer_count = model.configure_backbone_attention(spec.backend, spec.kernel_dtype)
         print(f"  external {spec.backend} packed-varlen {spec.kernel_dtype}: "
-              f"{layer_count} backbone attention layers; all model weights FP32", flush=True)
-    if _fp16(variant):
-        model = model.half()
-    else:
-        verify_fp32_parameters(model)
+              f"{layer_count} backbone attention layers; rest of the model: "
+              f"{model_precision(variant)}", flush=True)
+    dtype, autocast = model_precision(variant)
+    if not autocast:
+        model = model.to(dtype=dtype)  # Floating parameters and buffers only.
+        if dtype != torch.float32:
+            for module in fp32_modules(model, variant).values():
+                module.float()  # Restored below from the checkpoint: the cast lost precision.
+            model.load_state_dict(safe_state, strict=not partial)
+            cast_layer_inputs(model)
+    for module in fp32_modules(model, variant).values():
+        run_in_fp32(module)
+    verify_fp32_parameters(model, variant)
     return model.eval()
 
 
-def verify_fp32_parameters(model: torch.nn.Module) -> dict:
-    """Fail if checkpoint weights, buffers or trainable layers are downcast."""
-    if FULL_FP16:
-        return {"status": "unchecked", "reason": "FP16 execution path is allowed"}
-    wrong = [(n, str(p.dtype)) for n, p in model.named_parameters()
-             if p.is_floating_point() and p.dtype != torch.float32]
-    wrong += [(n, str(b.dtype)) for n, b in model.named_buffers()
-              if b.is_floating_point() and b.dtype != torch.float32]
+def cast_layer_inputs(model: torch.nn.Module) -> None:
+    """Cast floating inputs of weighted layers to the layer's own dtype (full-cast variants).
+
+    The set decoder deliberately computes some geometry (slot positions, pooled summaries) in
+    FP32 and feeds it to ordinary layers; autocast would convert it there, a plain cast fails.
+    """
+    from mlpf.model.mlpf import SimpleMultiheadAttention, is_jagged_tensor
+
+    def lower(a, dtype):
+        if is_jagged_tensor(a):
+            return a.with_values(a.values.to(dtype))
+        return a.to(dtype) if isinstance(a, torch.Tensor) and a.is_floating_point() else a
+
+    def cast(module, args):
+        return tuple(lower(a, module.weight.dtype) for a in args)
+
+    def cast_attention(module, args):  # q can be the FP32 encoder output (elems_as_queries).
+        return tuple(lower(a, module.out_proj.weight.dtype) for a in args)
+    for module in model.modules():
+        if isinstance(module, (torch.nn.Linear, torch.nn.LayerNorm)) and module.weight is not None:
+            module.register_forward_pre_hook(cast)
+        elif isinstance(module, SimpleMultiheadAttention):
+            module.register_forward_pre_hook(cast_attention)
+
+
+def verify_fp32_parameters(model: torch.nn.Module, variant) -> dict:
+    """Fail if any weight or buffer is not in the variant's storage dtype (FP32 unless *_model)."""
+    dtype, autocast = model_precision(variant)
+    kept = tuple(f"{path}." for path in fp32_modules(model, variant))
+
+    def expected_for(name):
+        return torch.float32 if autocast or name.startswith(kept) else dtype
+    expected = torch.float32 if autocast else dtype
+    wrong = [(n, str(t.dtype)) for n, t in (*model.named_parameters(), *model.named_buffers())
+             if t.is_floating_point() and t.dtype != expected_for(n)]
     if wrong:
-        raise TypeError(f"All model floating weights/buffers must be FP32; unexpected: {wrong[:12]}")
+        raise TypeError(f"All model floating weights/buffers must be {expected}; unexpected: {wrong[:12]}")
     return {"status": "verified", "floating_parameters": sum(p.numel() for p in model.parameters()
                                                             if p.is_floating_point()),
-            "all_float32": True}
+            "dtype": str(expected), "fp32_modules": [k[:-1] for k in kept],
+            "all_float32": expected == torch.float32}
 
 
 def verify_fp32_layers(model, variant, input_dim, seq_len, device):
     """Untimed eager preflight for linear/LN, residual, task readouts and heads."""
-    if _fp16(variant):
-        return {"status": "unchecked", "reason": "FP16 execution path is allowed"}
+    if _lowered(variant):
+        return {"status": "unchecked", "reason": f"model precision {model_precision(variant)}"}
     from mlpf.model.mlpf import PreLnSelfAttentionLayer, TaskQueryAttentionReadout, RegressionOutput
     issues = []
     inspected = {"linear": 0, "layernorm": 0, "backbone": 0, "readout": 0, "regression": 0}
@@ -252,8 +337,8 @@ def verify_fp32_layers(model, variant, input_dim, seq_len, device):
 
 
 def validate_predictions_fp32(out, mask, variant_name):
-    if FULL_FP16:
-        return {"status": "unchecked", "reason": "FP16 execution path is allowed"}
+    if _lowered(get_variant(variant_name)):
+        return {"status": "unchecked", "reason": "lowered model precision"}
 
     if not isinstance(out, (tuple, list)) or len(out) < 4:
         raise TypeError(f"{variant_name}: model must return (bid, id, momentum, pu, ...)")
@@ -293,8 +378,6 @@ def verify_external_kernel_event_isolation(variant, device, num_heads, head_dim)
     This detects an implementation that erroneously attends across cu_seqlens
     boundaries. Uses the exact selected backend and numerical dtype (not SDPA).
     """
-    if FULL_FP16:
-        return {"status": "unchecked", "reason": "FP16 execution path is allowed"}
     if variant.attention.backend is None:
         return None
     from attention_backends import run_packed_attention
@@ -353,9 +436,10 @@ def forward(model: torch.nn.Module, variant: Variant, x: torch.Tensor,
             mask: torch.Tensor) -> tuple[torch.Tensor, ...]:
     if mask.dtype != torch.bool:
         raise TypeError(f"{variant.name}: benchmark requires bool mask")
-    if _fp16(variant):
-        x = x.to(torch.float16)
-    with attention_context(variant):
+    dtype, autocast = model_precision(variant)
+    if not autocast and not variant.precision.keep_fp32:
+        x = x.to(dtype)  # FP32 parts need FP32 inputs; cast_layer_inputs lowers x elsewhere.
+    with attention_context(variant), torch.autocast(x.device.type, dtype=dtype, enabled=autocast):
         out = (variant.forward_fn(model, x, mask) if variant.forward_fn is not None
                else model(x, mask))
     if SET_OUTPUT and not isinstance(out, (tuple, list)) and hasattr(out, "predictions"):
@@ -1108,7 +1192,11 @@ def accuracy(model, variant, batches, reference, device, pinned,
     total = sum(counts.values())
     has_invalid = any(invalid.values())
     if has_invalid:
-        raise ValueError(f"{variant.name}: nonfinite accuracy predictions: {invalid}")
+        message = f"{variant.name}: nonfinite accuracy predictions: {invalid}"
+        if not _lowered(variant):
+            raise ValueError(message)
+        # Overflow is a result, not a benchmark failure, when the whole model is lowered.
+        print(f"WARNING: {message}", flush=True)
     macro = [row["mae"] for row in per_event if row["mae"] is not None]
     per_event.sort(key=lambda row: row["event_id"])
     return {
@@ -1168,14 +1256,13 @@ def run_job(job: dict[str, Any], variant_name: str, output: Path):
         SYNTHETIC_ROWS = torch.cat(events[:8]).contiguous()
     input_fingerprint = event_fingerprint(events)
     from attention_backends import validate_backend
-    backend_validation = ({"status": "skipped (FULL_FP16)"} if FULL_FP16 and variant.attention.backend is not None
-                        else validate_backend(variant.attention.backend,
+    backend_validation = (validate_backend(variant.attention.backend,
                                             variant.attention.kernel_dtype, device,
                                             int(config.model.attention.head_dim))
                         if variant.attention.backend is not None else
                         {"status": "fp32_efficient", "native_varlen": False})
     model = build_model(config, state, variant, device, settings["allow_partial_state"])
-    parameter_validation = verify_fp32_parameters(model)
+    parameter_validation = verify_fp32_parameters(model, variant)
     event_isolation_validation = verify_external_kernel_event_isolation(
         variant, device, int(config.model.attention.num_heads),
         int(config.model.attention.head_dim))

@@ -229,14 +229,13 @@ def run_variant(W, torch, OutputMode, variant, settings, config, state, multiple
     torch.set_float32_matmul_precision("high" if variant.precision.allow_tf32 else "highest")  # run_job
     torch.backends.cudnn.benchmark = settings.get("cudnn_benchmark", False)        # run_job
     from attention_backends import validate_backend
-    backend_validation = ({"status": "skipped (FULL_FP16)"} if W.FULL_FP16 and variant.attention.backend is not None
-                          else validate_backend(variant.attention.backend,
+    backend_validation = (validate_backend(variant.attention.backend,
                                                 variant.attention.kernel_dtype, device,
                                                 int(config.model.attention.head_dim))
                           if variant.attention.backend is not None else
                           {"status": REFERENCE, "native_varlen": False})                     # run_job
     model = W.build_model(config, state, variant, device, settings["allow_partial_state"])  # run_job
-    parameter_validation = W.verify_fp32_parameters(model)                         # run_job
+    parameter_validation = W.verify_fp32_parameters(model, variant)                      # run_job
     event_isolation_validation = W.verify_external_kernel_event_isolation(         # run_job
         variant, device, int(config.model.attention.num_heads), int(config.model.attention.head_dim))
     kernel_accuracy_validation = W.verify_external_kernel_accuracy(               # run_job
@@ -343,7 +342,12 @@ def run_all(args, settings, data_dir: Path):
 
 
 # ----------------------------------------------------------------------------- jets
-def compute_jets(variants, data_dir: Path, ds):
+def compute_jets(variants, data_dir: Path, ds, reference=REFERENCE, reference_jets=None):
+    """Cluster every variant's particles and match its jets to the reference jets.
+
+    reference is one of the variants, or (benchmark_physics_truth.py) the name of an external
+    collection given as ready-made jets: reference_jets = {pt, eta, phi, energy, counts}.
+    """
     import awkward
     import fastjet
     import vector
@@ -359,8 +363,8 @@ def compute_jets(variants, data_dir: Path, ds):
     for v, path in zip(variants, paths):
         metas[v], loaded = load_npz(path)
         colls[v] = loaded["pred"]
-        if metas[v]["dataset_fingerprint_sha256"] != metas[REFERENCE]["dataset_fingerprint_sha256"]:
-            raise RuntimeError(f"Fingerprint mismatch: {v} was run on different events than {REFERENCE}")
+        if metas[v]["dataset_fingerprint_sha256"] != metas[variants[0]]["dataset_fingerprint_sha256"]:
+            raise RuntimeError(f"Fingerprint mismatch: {v} was run on different events than {variants[0]}")
     jetdef, ptcut, dr = get_jet_config(ds)
     rel_cut = JET_CONFIG[ds.value].match_rel_pt
 
@@ -387,6 +391,10 @@ def compute_jets(variants, data_dir: Path, ds):
         if dropped[name]:
             print(f"WARNING: {name}: {dropped[name]} non-finite particles excluded from clustering", flush=True)
 
+    if reference_jets is not None:
+        vec, _ = p4(reference_jets, reference_jets["pt"] > ptcut)
+        jets[reference] = vector.awk(vec)
+
     def match(ref, cand):
         m = match_two_jet_collections(jets, ref, cand, dr)
         ref_pt = awkward.to_numpy(awkward.flatten(jets[ref].pt[m[ref]], axis=1))
@@ -395,20 +403,25 @@ def compute_jets(variants, data_dir: Path, ds):
                                         f"jets_{cand}_pt": jets[cand].pt}, ref, cand, rel_cut)
         if len(ratio) == 0:  # plot_utils.med_iqr reports 0, 0 for empty input; make emptiness visible.
             metrics["med"] = metrics["iqr"] = float("nan")
-        return {"ratio": ratio, "ref_pt": ref_pt, **metrics}
+        return {"ratio": ratio, "ref_pt": ref_pt, "matches_per_event": awkward.to_numpy(awkward.num(m[ref])),
+                "cand_pt": ratio * ref_pt, **metrics}
 
     flat = {name: {k: awkward.to_numpy(awkward.flatten(getattr(j, k))) for k in ("pt", "eta")}
             for name, j in jets.items()}
     for name in flat:
         if len(flat[name]["pt"]) == 0:
             print(f"WARNING: {name}: zero jets above {ptcut} GeV", flush=True)
-    vs_ref = {name: match(REFERENCE, name) for name in colls if name != REFERENCE}
-    return dict(flat=flat, vs_ref=vs_ref, dropped=dropped, n_particles=n_particles, metas=metas,
-                ref_meta=metas[REFERENCE], ptcut=ptcut, dr=dr, rel_cut=rel_cut, ds_name=ds.value)
+    for name in flat:
+        flat[name]["counts"] = awkward.to_numpy(awkward.num(jets[name].pt))
+    vs_ref = {name: match(reference, name) for name in colls if name != reference}
+    return dict(reference=reference, colls=colls,
+                flat=flat, vs_ref=vs_ref, dropped=dropped, n_particles=n_particles, metas=metas,
+                ref_meta=metas[variants[0]], ptcut=ptcut, dr=dr, rel_cut=rel_cut, ds_name=ds.value)
 
 
 # ----------------------------------------------------------------------------- plots
-def plot_report(r, variants, path: Path):
+def plot_report(r, variants, path: Path, extra_pages=None):
+    """extra_pages(r, pdf, style, title): optional hook that appends pages to the report."""
     import matplotlib
     import matplotlib.ticker
     matplotlib.use("Agg")
@@ -417,13 +430,14 @@ def plot_report(r, variants, path: Path):
     import mplhep
     from mlpf.plotting.plot_utils import EVALUATION_DATASET_NAMES, GENJET_BINS_PT_DATASET
 
-    order = list(variants)  # Reference first.
-    compared = [n for n in order if n != REFERENCE]
+    reference = r["reference"]
+    order = [reference, *(v for v in variants if v != reference)]  # Reference first.
+    compared = [n for n in order if n != reference]
     tab = plt.get_cmap("tab10")
 
     def style(name):  # Variants: tab10 in --variants order; earlier = thicker, so identical lines stay visible.
-        if name == REFERENCE:
-            return {"label": f"{REFERENCE} (reference)", "color": "black", "linestyle": "-", "linewidth": 2.0}
+        if name == reference:
+            return {"label": f"{reference} (reference)", "color": "black", "linestyle": "-", "linewidth": 2.0}
         i = compared.index(name)
         return {"label": name, "color": tab(i % 10), "linestyle": "-", "linewidth": max(1.0, 3.2 - 0.45 * i)}
 
@@ -462,7 +476,7 @@ def plot_report(r, variants, path: Path):
     meta0 = r["ref_meta"]
     base = meta0["dataset"].split("/")[0].split(":")[0]
     title = (f"{EVALUATION_DATASET_NAMES.get(base, base)} | {meta0['num_events']} events "
-             f"({meta0['split']} split) | anti-kt R=0.4, pT>{r['ptcut']:g} GeV, ΔR<{r['dr']:g} | ref: {REFERENCE}")
+             f"({meta0['split']} split) | anti-kt R=0.4, pT>{r['ptcut']:g} GeV, ΔR<{r['dr']:g} | ref: {reference}")
     path.parent.mkdir(parents=True, exist_ok=True)
     with plt.rc_context(mplhep.styles.CMS), PdfPages(path) as pdf:
         # (a) spectra with ratio-to-reference
@@ -473,7 +487,7 @@ def plot_report(r, variants, path: Path):
                 ("eta", np.linspace(-5, 5, 41), r"Jet $\eta$")]):
             ax = fig.add_subplot(grid[0, col])
             rax = fig.add_subplot(grid[1, col], sharex=ax)
-            ref_h = np.histogram(r["flat"][REFERENCE][key], bins)[0]
+            ref_h = np.histogram(r["flat"][reference][key], bins)[0]
             for name in order:
                 h = np.histogram(r["flat"][name][key], bins)[0]
                 kw = style(name)
@@ -482,7 +496,7 @@ def plot_report(r, variants, path: Path):
                 with np.errstate(divide="ignore", invalid="ignore"):
                     ratio = np.where(ref_h > 0, h / ref_h, np.nan)
                     rax.stairs(ratio, bins, **{**kw, "label": None})
-                    if name != REFERENCE:  # ref/ref is exactly 1; others: uncorrelated Poisson propagation.
+                    if name != reference:  # ref/ref is exactly 1; others: uncorrelated Poisson propagation.
                         ok = (h > 0) & (ref_h > 0)
                         rax.errorbar(dodge(bins, name, key == "pt")[ok], ratio[ok],
                             yerr=ratio[ok] * np.sqrt(1 / h[ok] + 1 / ref_h[ok]), fmt="o",
@@ -492,7 +506,7 @@ def plot_report(r, variants, path: Path):
             ax.tick_params(labelbottom=False)
             ax.legend(fontsize=11, loc="upper right")
             rax.axhline(1, color="black", lw=0.8)
-            rax.set(xlabel=xlabel, ylabel=f"/ {REFERENCE}", ylim=(0.5, 1.5),
+            rax.set(xlabel=xlabel, ylabel=f"/ {reference}", ylim=(0.5, 1.5),
                     xscale="log" if key == "pt" else "linear")
         fig.suptitle(f"Jet spectra (error bars: Poisson √N)  |  {title}", fontsize=14)
         pdf.savefig(fig, bbox_inches="tight")
@@ -509,8 +523,8 @@ def plot_report(r, variants, path: Path):
                 ax.stairs(counts, bins, **{**style(name), "label": legend_label(name, m)})
                 poisson_bars(ax, counts, bins, name)
             ax.axvline(1, color="black", lw=0.8, ls="--")
-            ax.set(xlabel=f"Matched jet $p_T$ / {REFERENCE} jet $p_T$", ylabel="Matched jets / bin")
-            ax.set_title(f"Response vs {REFERENCE}" + (" (zoom)" if col else "") +
+            ax.set(xlabel=f"Matched jet $p_T$ / {reference} jet $p_T$", ylabel="Matched jets / bin")
+            ax.set_title(f"Response vs {reference}" + (" (zoom)" if col else "") +
                          "  |  legend: median ± IQR", fontsize=13)
             ax.legend(fontsize=10, loc="upper right")
         fig.suptitle(f"Jet response (error bars: Poisson √N)  |  {title}", fontsize=14)
@@ -532,10 +546,10 @@ def plot_report(r, variants, path: Path):
             ax.set_xscale("log")
             ax.set_xticks(edges, [str(e) for e in edges])
             ax.xaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
-        ax_med.axhline(1, color="black", lw=0.8, ls="--", label=f"{REFERENCE} (reference)")
+        ax_med.axhline(1, color="black", lw=0.8, ls="--", label=f"{reference} (reference)")
         ax_res.axhline(0, color="black", lw=0.8, ls="--")
-        ax_med.set(xlabel=f"{REFERENCE} jet $p_T$ [GeV]", ylabel="Response median")
-        ax_res.set(xlabel=f"{REFERENCE} jet $p_T$ [GeV]", ylabel="Response IQR / median", ylim=(0, None))
+        ax_med.set(xlabel=f"{reference} jet $p_T$ [GeV]", ylabel="Response median")
+        ax_res.set(xlabel=f"{reference} jet $p_T$ [GeV]", ylabel="Response IQR / median", ylim=(0, None))
         ax_med.legend(fontsize=11)
         fig.suptitle(f"Binned response (error bars: bootstrap std, {N_BOOTSTRAP} resamples; "
                      f"empty bins left blank)  |  {title}", fontsize=14)
@@ -548,7 +562,11 @@ def plot_report(r, variants, path: Path):
                   f"|r-1|<{r['rel_cut']:g} frac", "Median", "IQR", "IQR/med"]
         rows = []
         for name in order:
-            g, meta = r["vs_ref"].get(name), r["metas"][name]
+            g, meta = r["vs_ref"].get(name), r["metas"].get(name)
+            if meta is None:  # External reference jets (truth): nothing was run.
+                rows.append([style(name)["label"], *["-"] * 5, str(meta0["num_events"]), *["-"] * 3,
+                             str(len(r["flat"][name]["pt"])), *["-"] * 5])
+                continue
             nonfinite = {k: v for k, v in meta["nonfinite"].items() if v}
             bv = meta["backend_validation"]
             rows.append([
@@ -578,11 +596,13 @@ def plot_report(r, variants, path: Path):
         table.scale(1, 1.8)
         for i, name in enumerate(order, start=1):
             table[i, 0].get_text().set_color(style(name)["color"])
-        ax.set_title(f"Summary  |  {title}\nMatched frac = one-to-one matches / {REFERENCE} jets; "
+        ax.set_title(f"Summary  |  {title}\nMatched frac = one-to-one matches / {reference} jets; "
                      f"resolution = IQR (p75 - p25) of matched pT ratio; Dropped = non-finite particles "
                      "excluded from clustering", fontsize=12)
         pdf.savefig(fig, bbox_inches="tight")
         plt.close(fig)
+        if extra_pages is not None:
+            extra_pages(r, pdf, style, title)
     print(f"Report: {path}", flush=True)
 
 

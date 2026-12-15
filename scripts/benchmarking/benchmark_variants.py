@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """MLPF attention-only mixed-precision benchmark variant registry.
 
-All inputs, weights, features, projections, FFNs and heads stay FP32. The chosen
+By default all inputs, weights, features, projections, FFNs and heads stay FP32;
+the *_model and *_autocast variants lower them too (see Precision). The chosen
 external FlashAttention or SageAttention kernel casts only Q/K/V *at the packed
 kernel boundary* (SageAttention then quantizes internally: INT8 QK with FP16/FP8
-PV for SA2/SA2++, FP4 for SA3; see attention_backends.py). No autocast,
-model/inputs dtype overrides, SDPA Flash, NestedTensor or cuDNN variants.
+PV for SA2/SA2++, FP4 for SA3; see attention_backends.py). No SDPA Flash, NestedTensor or cuDNN variants.
 This module remains importable without importing torch.
 """
 from __future__ import annotations
@@ -20,8 +20,21 @@ ForwardFunction = Callable[[Any, Any, Any], Any]
 
 @dataclass(frozen=True)
 class Precision:
-    """TF32 controls FP32 linear algebra only; weights and inputs always FP32."""
+    """Precision of everything except the attention kernel (Attention.kernel_dtype).
+
+    model_dtype  "float32" (default), "float16" or "bfloat16".
+    autocast     False: weights, buffers and inputs are cast to model_dtype ("full" cast).
+                 True: weights and inputs stay FP32 and torch.autocast(model_dtype) picks
+                 the dtype per operation, as in MLPF training.
+    allow_tf32   TF32 for FP32 linear algebra only.
+    keep_fp32    Parts kept in FP32 although the rest is lowered (benchmark_worker.FP32_PARTS):
+                 "cls" classification heads, "reg" regression heads, "encoder" input encoder.
+                 An FP32 encoder output also keeps the backbone's residual stream in FP32.
+    """
     allow_tf32: bool = False
+    model_dtype: str = "float32"
+    autocast: bool = False
+    keep_fp32: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -69,9 +82,12 @@ class Variant:
                     if self.attention.compiled_expected_ops is not None else None
                 ),
             },
-            "precision": {"allow_tf32": self.precision.allow_tf32},
-            "model_dtype": "float32",
-            "input_dtype": "float32",
+            "precision": {"allow_tf32": self.precision.allow_tf32,
+                          "model_dtype": self.precision.model_dtype,
+                          "autocast": self.precision.autocast,
+                          "keep_fp32": list(self.precision.keep_fp32)},
+            "model_dtype": ("float32" if self.precision.autocast else self.precision.model_dtype),
+            "input_dtype": ("float32" if self.precision.autocast else self.precision.model_dtype),
             "config_overrides": self.config_overrides,
             "model_transform": function_name(self.model_transform),
             "input_transform": function_name(self.input_transform),
@@ -145,9 +161,40 @@ _SAGE = tuple(_sage_variant(backend, label, dtype)
               for backend in _SAGE_LABELS
               for label, dtype in (("fp16", "float16"), ("bf16", "bfloat16")))
 _EXTERNAL = (*_FLASH, *_SAGE)
+
+
+def _model_precision_variants(v: Variant) -> tuple[Variant, ...]:
+    """The same attention kernel with the rest of the model in the kernel's dtype.
+
+    <name>_model:    full cast of weights, buffers and inputs.
+    <name>_autocast: FP32 weights and inputs under torch.autocast.
+    Each also with parts kept in FP32: _cls32 (classification heads), _heads32 (all output
+    heads), _enc32 (input encoder and hence the residual stream), _io32 (_heads32 + _enc32).
+    """
+    dtype = v.attention.kernel_dtype
+    return tuple(
+        replace(v, name=f"{v.name}_{suffix}{part}",
+                precision=Precision(model_dtype=dtype, autocast=autocast, keep_fp32=keep),
+                notes=v.notes.replace("full model and all other operations FP32",
+                                      f"all other operations: {dtype} {how}"
+                                      + (f", FP32 {'+'.join(keep)}" if keep else "")))
+        for suffix, autocast, how in (("model", False, "full cast"), ("autocast", True, "autocast"))
+        for part, keep in (("", ()), ("_cls32", ("cls",)), ("_heads32", ("cls", "reg")), ("_enc32", ("encoder",)),
+                           ("_io32", ("cls", "reg", "encoder"))))
+
+
+def _tf32(v: Variant) -> Variant:
+    """TF32 matrix multiplies wherever v still computes in FP32; weights and sums stay FP32."""
+    return replace(v, name=v.name + "_tf32", precision=replace(v.precision, allow_tf32=True),
+                   notes=v.notes + "; TF32 for FP32 matrix multiplies")
+
+
+_LOWERED = tuple(p for v in _EXTERNAL for p in _model_precision_variants(v))
 VARIANTS: tuple[Variant, ...] = (
     _REFERENCE,
     *_EXTERNAL,
+    *_LOWERED,
+    *(_tf32(v) for v in (*_EXTERNAL, *_LOWERED) if v in _EXTERNAL or v.precision.keep_fp32),
     *(replace(v, name=v.name + "_compiled", compile=True,
                notes=v.notes + "; torch.compile with documented external-call graph break")
       for v in _EXTERNAL),
