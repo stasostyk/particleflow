@@ -3,7 +3,9 @@
 **ML-based particle flow (MLPF)** focuses on developing full event reconstruction for particle detectors using computationally scalable and flexible machine learning models. The project aims to improve particle flow reconstruction across various detector environments, including CMS, as well as future detectors via Key4HEP.
 We build on existing, open-source simulation software by the experimental collaborations.
 
-Read the [user documentation](https://jpata.github.io/particleflow/) for the physics overview, installation and workflow guides, current capabilities, publications, and roadmap. The Markdown source is in [`docs/`](docs/index.md).
+**Documentation: [jpata.github.io/particleflow](https://jpata.github.io/particleflow/)**
+
+Read the documentation for the physics overview, installation and workflow guides, current capabilities, publications, and development priorities. The Markdown source is in [`docs/`](docs/index.md).
 
 <p float="left">
   <img src="images/diagram.svg" alt="High-level overview" width="800"/>
@@ -20,27 +22,6 @@ uv run ./scripts/local_test_cld.sh
 uv run ./scripts/local_test_cms.sh
 ```
 
-Before opening a pull request, run the lightweight quality checks with
-`uvx --python 3.12 pre-commit run --all-files`. The cyclomatic-complexity check covers the
-first-party `mlpf/` package (not the vendored detector configuration under
-`mlpf/data/key4hep/gen/`) and rejects new functions above the transitional
-complexity ceiling. Prefer small, single-purpose helpers when generating or
-refactoring code; a local `# noqa: C901` should be a reviewed exception, not an
-automatic workaround.
-
-To run the same all-files check before every local commit, enable the repository
-hook with `git config core.hooksPath .githooks`. The hook uses the same pre-commit
-flags and Python version as GitHub Actions. It requires `uv`, which installs the
-lint tool and Python 3.12 if needed.
-
-Alternatively, you can use a prepared container:
-```
-apptainer exec --nv https://jpata.web.cern.ch/jpata/pytorch-20260305-08d6950.sif ./scripts/local_test_cld.sh
-apptainer exec --nv https://jpata.web.cern.ch/jpata/pytorch-20260305-08d6950.sif ./scripts/local_test_cms.sh
-```
-
-
-
 ### **Datasets**
 
 See the user documentation to [choose a dataset](https://jpata.github.io/particleflow/datasets/catalog), [download and verify published TFDS data](https://jpata.github.io/particleflow/datasets/download), or [produce and publish a dataset](https://jpata.github.io/particleflow/datasets/generate).
@@ -49,11 +30,16 @@ See the user documentation to [choose a dataset](https://jpata.github.io/particl
 
 The [training guide](https://jpata.github.io/particleflow/training/train) provides a verified CPU check, a bounded GPU example, expected outputs, and checkpoint continuation.
 
+For CLD hit-based reconstruction, the recommended model is `pyg-cld-hits-heptv2-set-v1`
+(grouped HEPTv2 with tracker-neighborhood features), using the
+[`cld_pf_heptv2_default_50k` training scenario](configs/training/scenarios/cld_pf_heptv2_default_50k.yaml).
+See the [scenario guide](configs/training/README.md) for launch commands.
+
 ### **Model Upload**
 
 To upload a trained model to the Hugging Face Hub:
 ```bash
-uv run python3 scripts/upload_model_hf.py experiments/pyg-clic-hits-v1_clic_20260328_144021_479374 --version v3.1.0
+uv run python3 scripts/upload_model_hf.py experiments/pyg-clic-v1_clic_20260328_101206_529710 --version v3.1.0
 ```
 
 ### **Model Download & Evaluation**

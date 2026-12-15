@@ -4,6 +4,14 @@ Use this workflow to create a custom or unpublished dataset. New users should no
 
 This guide covers the shared Pixi/Snakemake procedure. Read [CMS data production](cms.md) or [CLD and CLIC production](key4hep.md) before launching a detector-specific campaign. For a two-file software check, use the [quickstart](../getting-started/quickstart.md).
 
+To reproduce the CLD, CLICdet, IDEA and ILD datasets of the Key4hep v1.4.0
+release, follow the [Key4hep v1.4.0 production](key4hep-50k.md) instead. It
+builds five samples per detector in one Slurm workflow.
+
+To budget a production, see [Estimate production cost](production-cost.md)
+for the compute time and storage per event and how to convert them into a
+funding estimate.
+
 ## Stages and gates
 
 | Stage | Command | Input | Output | Gate before continuing |
@@ -11,7 +19,7 @@ This guide covers the shared Pixi/Snakemake procedure. Read [CMS data production
 | Simulation | `pixi run gen` | Production sample and detector configuration | ROOT/EDM files below `gen/` | Expected files exist and generation logs finish successfully |
 | Postprocessing | `pixi run post` | Generated ROOT/EDM files | CMS pickle or Key4HEP Parquet below `post/` | Files open; for CLD/CLIC, strict Parquet validation passes |
 | TFDS, track/cluster | `pixi run tfds` | Postprocessed files | Versioned TFDS directories below `tfds/` | Builder metadata and one event can be read |
-| TFDS, hits | `pixi run tfds_hit` | Key4HEP Parquet containing hit fields | Versioned hit TFDS below `tfds/` | Metadata/event read plus hit validation passes |
+| TFDS, general | `pixi run tfds_full` | Postprocessed Parquet for one physics sample | Versioned `*_full` TFDS below `tfds/` | Label alignment, references and energy accounting validate during the build |
 
 Dataset-integrity gates establish the quality of upstream events before a long training run. Training and physics validation then answer downstream model and performance questions.
 
@@ -56,7 +64,7 @@ Before running anything, review the selected entry under `productions` in `parti
 
 ## Generate and inspect the workflow
 
-Choose exactly one production name: `cms_run3`, `cld`, or `clic`.
+Choose exactly one production name from `productions` in `particleflow_spec.yaml`: `cms_run3`, `cld`, `clic`, `idea`, or one of the CLD granularity-scan productions (`cld_ecal_pitch_*`, `cld_hcal_pitch_*`). ColliderML is converted from the public release rather than simulated; see [ColliderML production](colliderml.md#production).
 
 ```bash
 PROD=cld pixi run snakefile
@@ -99,7 +107,7 @@ uv run python tests/validate_parquet.py \
   --plots-dir validation_plots/cld
 ```
 
-Strict mode is the default and exits nonzero on a failed gate. It writes `validation_report.json` plus diagnostic plots. Use the matching `clic` detector and process path for CLIC. CMS postprocessing emits compressed pickle and uses the [CMS-specific checks](cms.md).
+The validator runs every check, writes `validation_report.json` and plots, and exits nonzero if a check fails. Use the matching `clic` detector and process path for CLIC. CMS postprocessing emits compressed pickle and uses the [CMS-specific checks](cms.md).
 
 ## Build and verify TFDS
 
@@ -109,13 +117,26 @@ Build the track-and-cluster representation after the intermediate-data checks pa
 PROD=cld pixi run tfds
 ```
 
-For a CLD or CLIC hit study, the same validated Parquet files supply the hit representation:
+The same validated Parquet files supply the general representation, which adds tracker and calorimeter hits:
 
 ```bash
-PROD=cld pixi run tfds_hit
+PROD=cld pixi run tfds_full
 ```
 
+This builds the [general datasets](full.md) (tracks, clusters and hits with truth
+labels) for every sample in the production's `tfds_full_mapping` (CLD, CLIC,
+ILD, IDEA and MAIA). The generated jobs read each sample's `post/<process_name>/` directory and
+split its Parquet files by source file, with separate train and test events.
+ColliderML uses its Flatiron launcher with the `full` view, for example
+`sbatch --array=1-10 scripts/flatiron/colliderml_tfds.sh pu0 /path/to/parquet full`.
+
+Run `PROD=<production> pixi run snakefile` after changing a production workspace
+or merging generator changes, then review the generated scripts before launch.
+
 Adapt the metadata and single-event checks in [Download a dataset](download.md) to the workspace's `tfds/` directory and exact configured version. A successful read is the final dataset-production gate.
+
+To make a completed version available from the Tallinn Grid storage endpoint,
+follow the [WebDAV transfer guide](webdav.md).
 
 ## Publish selected outputs
 
@@ -124,7 +145,7 @@ Publishing changes a shared external repository. Authenticate with a Hugging Fac
 ```bash
 # One TFDS configuration and version
 uv run python scripts/upload_hf.py tfds clic 1 \
-  --version 3.2.1 \
+  --version 3.3.0 \
   --dry-run
 
 # At most two ROOT files from each configured CLIC sample

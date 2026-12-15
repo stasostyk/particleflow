@@ -5,6 +5,7 @@ from typing import Union, List, Optional, NamedTuple
 import torch
 import torch.nn as nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
+from torch.utils.checkpoint import checkpoint
 
 from mlpf.logger import _logger
 from mlpf.model.gnnlsh import CombinedGraphLayer
@@ -16,7 +17,11 @@ except ImportError:
     LitePTLayer = None
 
 from mlpf.model.hept import HEPTLayer, trunc_normal_
-from mlpf.model.heptv2 import HEPTv2Layer
+from mlpf.model.heptv2 import HEPTv2Layer, fixed_point_coordinates, float_coordinates, heptv2_padding_layout
+from mlpf.model.input_normalization import InputNormalization
+from mlpf.model.feature_bag import FeatureBag
+from mlpf.model.calo_entry import ClusterCentroid, MultiSourceTrackCaloEntry, TrackCaloEntry
+from mlpf.model.tracker_features import TrackerDoubletFeatures
 from mlpf.model.set_decoder import ParticleSetDecoder
 
 from mlpf.conf import (
@@ -648,6 +653,23 @@ TRACKER_NEIGHBORHOOD_FEATURE_NAMES = (
     )
 )
 
+TRACKER_MOMENTUM_BASE_FEATURE_NAMES = (
+    "conformal_offset",
+    "curvature_asinh",
+    "axis_cos2phi",
+    "axis_sin2phi",
+    "along_axis_std",
+    "relative_transverse_rms",
+    "curvature_valid",
+    "rz_slope_asinh",
+    "rz_intercept_norm",
+    "rz_residual_norm",
+    "rz_valid",
+)
+TRACKER_MOMENTUM_FEATURE_NAMES = ("tracker_conformal_u_asinh", "tracker_conformal_v_asinh") + tuple(
+    f"tracker_momentum_{scale}_{name}" for scale in TRACKER_NEIGHBORHOOD_SCALE_NAMES for name in TRACKER_MOMENTUM_BASE_FEATURE_NAMES
+)
+
 
 class TrackerNeighborhoodFeatures(nn.Module):
     """GPU-native local-surface and cross-layer tracker-hit summaries."""
@@ -666,6 +688,12 @@ class TrackerNeighborhoodFeatures(nn.Module):
     SPEED_OF_LIGHT_MM_PER_NS = 299.792458
     NUM_OUTPUT_FEATURES = len(TRACKER_NEIGHBORHOOD_FEATURE_NAMES)
     OUTPUT_FEATURE_NAMES = TRACKER_NEIGHBORHOOD_FEATURE_NAMES
+
+    def __init__(self, momentum=False):
+        super().__init__()
+        self.momentum = momentum
+        self.OUTPUT_FEATURE_NAMES = TRACKER_NEIGHBORHOOD_FEATURE_NAMES + (TRACKER_MOMENTUM_FEATURE_NAMES if momentum else ())
+        self.NUM_OUTPUT_FEATURES = len(self.OUTPUT_FEATURE_NAMES)
 
     @staticmethod
     def _scatter_sum(inverse, values, num_bins):
@@ -748,6 +776,7 @@ class TrackerNeighborhoodFeatures(nn.Module):
         conformal_v,
         time_residual,
         system,
+        z,
     ):
         keys = (batch_index * num_eta_bins + eta_bin) * num_phi_bins + phi_bin
         occupied_keys, inverse = torch.unique(keys, sorted=True, return_inverse=True)
@@ -775,6 +804,14 @@ class TrackerNeighborhoodFeatures(nn.Module):
             ],
             dim=-1,
         )
+        if self.momentum:
+            # Reuse bin assignments and the existing scatter pass. Normalize
+            # lengths before accumulating the four longitudinal moments.
+            r_norm, z_norm = rho / self.POSITION_SCALE_MM, z / self.POSITION_SCALE_MM
+            values = torch.cat(
+                [values, weight[:, None] * torch.stack([r_norm, r_norm.square(), z_norm, r_norm * z_norm], dim=-1)],
+                dim=-1,
+            )
         reductions = self._scatter_sum(inverse, values, num_bins)
         local = reductions[inverse]
         count = local[:, 0]
@@ -846,7 +883,40 @@ class TrackerNeighborhoodFeatures(nn.Module):
             ],
             dim=-1,
         )
-        return features * valid.unsqueeze(-1), count * weight, local_distinct_surfaces * weight
+        momentum_features = features[:, :0]
+        if self.momentum:
+            along_variance = (0.5 * (covariance_trace + covariance_discriminant)).clamp_min(0.0)
+            offset = -torch.sin(principal_axis_angle) * mean_u + torch.cos(principal_axis_angle) * mean_v
+            curvature_valid = valid & (local_distinct_surfaces >= 3) & (spans[:, 1] >= 100.0) & (along_variance > 1.0e-10)
+            mean_r, mean_z = local[:, 15] / safe_count, local[:, 17] / safe_count
+            variance_r = (local[:, 16] / safe_count - mean_r.square()).clamp_min(0.0)
+            covariance_rz = local[:, 18] / safe_count - mean_r * mean_z
+            slope = covariance_rz / variance_r.clamp_min(1.0e-10)
+            rz_valid = valid & (local_distinct_surfaces >= 2) & (spans[:, 1] >= 5.0) & (variance_r > 1.0e-10)
+            # Centered residual sums avoid cancellation in nearly straight
+            # high-pT tracks (subtracting two similar covariance eigenvalues).
+            residuals = torch.stack([conformal_axis_residual, z_norm - mean_z - slope * (r_norm - mean_r)], dim=-1)
+            residual_variance = self._scatter_sum(inverse, weight[:, None] * residuals.square(), num_bins)[inverse] / safe_count[:, None]
+            momentum_features = (
+                torch.stack(
+                    [
+                        offset * curvature_valid,
+                        torch.asinh(2000.0 * offset.abs() / self.CONFORMAL_SCALE_MM) * curvature_valid,
+                        torch.cos(2.0 * principal_axis_angle) * curvature_valid,
+                        torch.sin(2.0 * principal_axis_angle) * curvature_valid,
+                        torch.sqrt(along_variance),
+                        torch.sqrt(residual_variance[:, 0] / along_variance.clamp_min(1.0e-10)),
+                        curvature_valid,
+                        torch.asinh(slope) * rz_valid,
+                        (mean_z - slope * mean_r) * rz_valid,
+                        torch.sqrt(residual_variance[:, 1]) * rz_valid,
+                        rz_valid,
+                    ],
+                    dim=-1,
+                )
+                * valid[:, None]
+            )
+        return features * valid.unsqueeze(-1), count * weight, local_distinct_surfaces * weight, momentum_features
 
     def forward(self, X_features, mask=None):
         geometry = X_features.to(torch.float32)
@@ -891,6 +961,7 @@ class TrackerNeighborhoodFeatures(nn.Module):
         surface_counts = []
         tracklet_counts = []
         tracklet_surface_counts = []
+        momentum_features = []
         for shift in self.SCALE_SHIFTS:
             divisor = 1 << shift
             eta_bin = torch.div(fine_eta_bin, divisor, rounding_mode="floor")
@@ -909,7 +980,7 @@ class TrackerNeighborhoodFeatures(nn.Module):
                 phi,
                 time_residual,
             )
-            local_tracklet_features, tracklet_count, tracklet_surface_count = self._tracklet_summary(
+            local_tracklet_features, tracklet_count, tracklet_surface_count, local_momentum_features = self._tracklet_summary(
                 batch_index,
                 eta_bin,
                 phi_bin,
@@ -926,12 +997,14 @@ class TrackerNeighborhoodFeatures(nn.Module):
                 conformal_v,
                 time_residual,
                 system,
+                z,
             )
             surface_features.append(local_surface_features)
             tracklet_features.append(local_tracklet_features)
             surface_counts.append(surface_count)
             tracklet_counts.append(tracklet_count)
             tracklet_surface_counts.append(tracklet_surface_count)
+            momentum_features.append(local_momentum_features)
 
         ratios = torch.stack(
             [
@@ -942,6 +1015,11 @@ class TrackerNeighborhoodFeatures(nn.Module):
             dim=-1,
         )
         engineered = torch.cat([*surface_features, *tracklet_features, ratios], dim=-1)
+        if self.momentum:
+            # Smooth compression preserves inner-layer information that the
+            # legacy geometry channels clip. Existing channels retain their order.
+            scaled_uv = torch.asinh(torch.stack([x, y], dim=-1) * inverse_rho_sq[:, None])
+            engineered = torch.cat([engineered, scaled_uv, *momentum_features], dim=-1)
         engineered = torch.nan_to_num(engineered, nan=0.0, posinf=0.0, neginf=0.0)
         engineered = engineered * valid.unsqueeze(-1)
         return engineered.reshape(batch_size, sequence_length, -1).to(X_features.dtype)
@@ -951,8 +1029,9 @@ class HitFeatureEngineering(nn.Module):
     """Append inexpensive geometry features to the raw EDM4HEP hit inputs.
 
     The original feature order is preserved because the regression heads use the
-    ET, eta, phi, and energy columns as skip-connection reference values. All
-    calculations are elementwise and run on the same device as the model input.
+    ET, eta, phi, and energy columns as skip-connection reference values.
+    Input-only geometry, grid reductions and optional bounded doublet searches
+    run on the same device as the model input and can also be precomputed.
     """
 
     POSITION_SCALE_MM = 3000.0
@@ -978,12 +1057,16 @@ class HitFeatureEngineering(nn.Module):
         "is_tracker",
     )
 
-    def __init__(self, geometry=True, tracker_neighborhood=True, calorimeter_neighborhood=True):
+    def __init__(self, geometry=True, tracker_neighborhood=True, calorimeter_neighborhood=True, tracker_momentum=False, tracker_doublets=False):
         super().__init__()
+        if tracker_momentum and not tracker_neighborhood:
+            raise ValueError("tracker_momentum requires tracker_neighborhood")
         self.enable_geometry = geometry
         self.enable_tracker_neighborhood = tracker_neighborhood
         self.enable_calorimeter_neighborhood = calorimeter_neighborhood
-        self.tracker_neighborhood = TrackerNeighborhoodFeatures()
+        self.tracker_neighborhood = TrackerNeighborhoodFeatures(momentum=tracker_momentum)
+        self.enable_tracker_doublets = tracker_doublets
+        self.tracker_doublets = TrackerDoubletFeatures()
         self.calorimeter_neighborhood = CalorimeterNeighborhoodFeatures()
 
     @property
@@ -993,6 +1076,7 @@ class HitFeatureEngineering(nn.Module):
                 self.NUM_GEOMETRY_FEATURES if self.enable_geometry else 0,
                 self.tracker_neighborhood.NUM_OUTPUT_FEATURES if self.enable_tracker_neighborhood else 0,
                 self.calorimeter_neighborhood.NUM_OUTPUT_FEATURES if self.enable_calorimeter_neighborhood else 0,
+                self.tracker_doublets.NUM_OUTPUT_FEATURES if self.enable_tracker_doublets else 0,
             ]
         )
 
@@ -1005,6 +1089,8 @@ class HitFeatureEngineering(nn.Module):
             names += self.tracker_neighborhood.OUTPUT_FEATURE_NAMES
         if self.enable_calorimeter_neighborhood:
             names += self.calorimeter_neighborhood.OUTPUT_FEATURE_NAMES
+        if self.enable_tracker_doublets:
+            names += self.tracker_doublets.OUTPUT_FEATURE_NAMES
         return names
 
     def forward(self, X_features, mask=None):
@@ -1060,6 +1146,8 @@ class HitFeatureEngineering(nn.Module):
             output_features.append(self.tracker_neighborhood(X_features, mask))
         if self.enable_calorimeter_neighborhood:
             output_features.append(self.calorimeter_neighborhood(X_features, mask))
+        if self.enable_tracker_doublets:
+            output_features.append(self.tracker_doublets(X_features, mask))
         return torch.cat(output_features, dim=-1)
 
 
@@ -1092,7 +1180,7 @@ class RegressionOutput(nn.Module):
         elif self.mode == RegressionMode.DIRECT_ELEMTYPE:
             nn_out = self.nn(x)
             elemtype_mask = torch.cat([elems[..., 0:1] == elemtype for elemtype in self.elemtypes], axis=-1)
-            nn_out = torch.sum(elemtype_mask * nn_out, axis=-1, keepdims=True)
+            nn_out = torch.sum(elemtype_mask.to(nn_out.dtype) * nn_out, axis=-1, keepdims=True)
             return nn_out
         elif self.mode == RegressionMode.DIRECT_ELEMTYPE_SPLIT:
             elem_outs = []
@@ -1100,7 +1188,7 @@ class RegressionOutput(nn.Module):
                 elem_outs.append(self.nn[elem](x))
             elemtype_mask = torch.cat([elems[..., 0:1] == elemtype for elemtype in self.elemtypes], axis=-1)
             elem_outs = torch.cat(elem_outs, axis=-1)
-            return torch.sum(elem_outs * elemtype_mask, axis=-1, keepdims=True)
+            return torch.sum(elem_outs * elemtype_mask.to(elem_outs.dtype), axis=-1, keepdims=True)
         elif self.mode == RegressionMode.ADDITIVE:
             nn_out = self.nn(x)
             return orig_value + nn_out
@@ -1114,8 +1202,8 @@ class RegressionOutput(nn.Module):
             nn_out1 = self.nn1(x)
             nn_out2 = self.nn2(x)
             elemtype_mask = torch.cat([elems[..., 0:1] == elemtype for elemtype in self.elemtypes], axis=-1)
-            a = torch.sum(elemtype_mask * nn_out1, axis=-1, keepdims=True)
-            b = torch.sum(elemtype_mask * nn_out2, axis=-1, keepdims=True)
+            a = torch.sum(elemtype_mask.to(nn_out1.dtype) * nn_out1, axis=-1, keepdims=True)
+            b = torch.sum(elemtype_mask.to(nn_out2.dtype) * nn_out2, axis=-1, keepdims=True)
             return orig_value * a + b
 
 
@@ -1128,19 +1216,39 @@ class MLPF(nn.Module):
 
         self.config = config.model
         self.output_mode = OutputMode(self.config.output_mode)
-        self.is_hit_dataset = config.dataset in (Dataset.CLD_HITS, Dataset.CLIC_HITS)
+        self.is_hit_dataset = config.dataset in (
+            Dataset.CLD_HITS,
+            Dataset.CLIC_HITS,
+            Dataset.COLLIDERML_HITS,
+            Dataset.IDEA_HITS,
+            Dataset.ILD_HITS,
+            Dataset.MAIA_HITS,
+        )
+        # General *_full datasets: element type codes follow config.full_elements. Hit
+        # feature engineering sees only hit rows, with the legacy tracker=1, calo=2 codes.
+        full_elements = tuple(config.full_elements) if config.uses_full_datasets() else ("hit_tracker", "hit_calo")
+        self.hit_only_elements = full_elements == ("hit_tracker", "hit_calo")
+        self.hit_element_codes = {
+            legacy_code: full_elements.index(kind) + 1 for legacy_code, kind in ((1, "hit_tracker"), (2, "hit_calo")) if kind in full_elements
+        }
         self.raw_input_dim = config.input_dim
         hit_feature_config = config.model.hit_feature_engineering
         self.feature_engineering = (
             HitFeatureEngineering(
                 geometry=hit_feature_config.geometry,
                 tracker_neighborhood=hit_feature_config.tracker_neighborhood,
+                tracker_momentum=hit_feature_config.tracker_momentum,
+                tracker_doublets=hit_feature_config.tracker_doublets,
                 calorimeter_neighborhood=hit_feature_config.calorimeter_neighborhood,
             )
             if self.is_hit_dataset and hit_feature_config.enabled
             else nn.Identity()
         )
         self.input_dim = self.raw_input_dim + (self.feature_engineering.num_output_features if self.uses_hit_feature_engineering else 0)
+        self.input_normalization = InputNormalization(self.raw_input_dim, config.dataset_versions()) if config.model.input_normalization else None
+        self.feature_bag = FeatureBag(self.raw_input_dim) if config.model.feature_bag else None
+        if self.feature_bag is not None:
+            self.input_dim = self.feature_bag.num_features
         self.num_classes = config.num_classes
         self.elemtypes_nonzero = config.elemtypes_nonzero
 
@@ -1192,6 +1300,7 @@ class MLPF(nn.Module):
         head_dropout_ff = sub_config.dropout_ff
         backbone_dropout_ff = sub_config.dropout_ff
         backbone_dropout_mha = 0.0
+        backbone_ffn_width = None
         export_onnx_fused = False
 
         if self.conv_type == ModelType.ATTENTION:
@@ -1222,7 +1331,9 @@ class MLPF(nn.Module):
                     raise ValueError("Detector-specific attention layers currently require learned_representation_mode='last'")
 
             embedding_dim = num_heads * head_dim
-            width = num_heads * head_dim
+            # Older pickled configs lack these optional attention widths.
+            width = getattr(sub_config, "width", None) or embedding_dim
+            backbone_ffn_width = getattr(sub_config, "ffn_dim", None) or embedding_dim
         elif self.conv_type == ModelType.GNNLSH:
             embedding_dim = sub_config.embedding_dim
             width = sub_config.width
@@ -1260,6 +1371,21 @@ class MLPF(nn.Module):
             width = sub_config.width
             num_heads = sub_config.num_heads
             self.use_pre_layernorm = False
+
+        # heptv2.track_hash_at_calo: the backbone sees X_features with the tracks' (eta, sin_phi,
+        # cos_phi) moved to their calorimeter entry point; the encoder and heads keep the raw ones.
+        self.track_calo_entry = None
+        if self.conv_type == ModelType.HEPTV2 and sub_config.track_hash_at_calo:
+            sources = config.dataset_versions()
+            entry_type = MultiSourceTrackCaloEntry if len(sources) > 1 else TrackCaloEntry
+            entry_source = sources if len(sources) > 1 else next(iter(sources), config.dataset.value)
+            self.track_calo_entry = entry_type(
+                entry_source, radius_mm=sub_config.track_hash_calo_radius_mm, endcap_z_mm=sub_config.track_hash_calo_endcap_z_mm
+            )
+        # heptv2.cluster_hash_at_centroid: likewise for the clusters, moved to their centroid direction.
+        self.cluster_centroid = None
+        if self.conv_type == ModelType.HEPTV2 and sub_config.cluster_hash_at_centroid:
+            self.cluster_centroid = ClusterCentroid(config.dataset.value)
 
         if self.use_detector_backbone and self.conv_type != ModelType.ATTENTION:
             raise ValueError("Detector-specific tracker/calo/common layers are only supported by the attention model")
@@ -1307,7 +1433,7 @@ class MLPF(nn.Module):
                 "num_layers": self.num_convs,
                 "activation": activation,
                 "embedding_dim": embedding_dim,
-                "width": width,
+                "width": backbone_ffn_width or width,
                 "dropout_ff": backbone_dropout_ff,
                 "dropout_mha": backbone_dropout_mha,
                 "num_heads": num_heads if self.conv_type in [ModelType.ATTENTION, ModelType.HEPT, ModelType.HEPTV2] else None,
@@ -1501,6 +1627,11 @@ class MLPF(nn.Module):
                     layer_params=layer_params,
                 )
             )
+        if self.conv_type == ModelType.HEPTV2 and self.config.heptv2.share_position_embedding:
+            # Initialize the complete layer stack before removing the extra
+            # MLPs so all weights common to both variants share initialization.
+            for layer in list(layers)[1:]:
+                layer.pe_func = None
         return layers
 
     def _build_backbone_layer(
@@ -1574,7 +1705,22 @@ class MLPF(nn.Module):
             )
         if self.conv_type == ModelType.HEPTV2:
             heptv2_conf = self.config.heptv2.model_dump()
-            for key in ["num_convs", "conv_type", "embedding_dim", "width", "activation", "dropout_ff", "num_heads"]:
+            heptv2_conf.pop("activation_checkpointing")
+            heptv2_conf.pop("pack_padding")
+            heptv2_conf.pop("share_position_embedding")
+            for key in [
+                "num_convs",
+                "conv_type",
+                "embedding_dim",
+                "width",
+                "activation",
+                "dropout_ff",
+                "num_heads",
+                "track_hash_at_calo",
+                "track_hash_calo_radius_mm",
+                "track_hash_calo_endcap_z_mm",
+                "cluster_hash_at_centroid",
+            ]:
                 if key in heptv2_conf:
                     heptv2_conf.pop(key)
             return HEPTv2Layer(
@@ -1587,16 +1733,18 @@ class MLPF(nn.Module):
             )
         raise ValueError(f"Unsupported conv type {self.conv_type}")
 
-    def _encode_inputs(self, X_features, mask=None, encoder=None):
+    def _encode_inputs(self, X_features, mask=None, encoder=None, source_id=None):
         encoder = self.nn0 if encoder is None else encoder
+        X_features = X_features if self.input_normalization is None else self.input_normalization(X_features, source_id)
+        inputs = X_features if self.feature_bag is None else self.feature_bag(X_features, source_id)
         if self.input_encoding == InputEncoding.JOINT:
-            encoded = encoder(X_features)
+            encoded = encoder(inputs)
         if self.input_encoding == InputEncoding.SPLIT:
             B, S, _ = X_features.shape
             num_types = len(self.elemtypes_nonzero)
-            all_embeddings = encoder(X_features).view(B, S, num_types, -1)
+            all_embeddings = encoder(inputs).view(B, S, num_types, -1)
             elemtype_mask = torch.cat([X_features[..., 0:1] == elemtype for elemtype in self.elemtypes_nonzero], axis=-1)
-            encoded = torch.sum(all_embeddings * elemtype_mask.unsqueeze(-1), axis=2)
+            encoded = torch.sum(all_embeddings * elemtype_mask.unsqueeze(-1).to(all_embeddings.dtype), axis=2)
         elif self.input_encoding not in [InputEncoding.JOINT, InputEncoding.SPLIT]:
             raise ValueError(f"Unsupported input encoding {self.input_encoding}")
         if mask is not None:
@@ -1608,29 +1756,65 @@ class MLPF(nn.Module):
         return isinstance(self.feature_engineering, HitFeatureEngineering)
 
     def _engineer_input_features(self, X_features, mask):
-        if self.is_hit_dataset:
-            # Temporary compatibility fix for hit TFDS 3.2.0, where postprocessing
-            # incorrectly stored elemtype=2 for tracker hits. Remove this rewrite
-            # once training has moved to corrected 3.2.1 datasets.
-            X_features = X_features.clone()
-            X_features[..., 0] = torch.where(
-                X_features[..., 10] == 3,
-                X_features.new_tensor(1),
-                X_features.new_tensor(2),
-            )
+        if self.is_hit_dataset and not self.hit_only_elements:
+            return self._engineer_mixed_input_features(X_features, mask)
         if self.uses_hit_feature_engineering:
             return self.feature_engineering(X_features, mask)
         return X_features
 
-    def _run_backbone(self, x, mask, initial_embedding, X_features, backbone=None):
+    def _engineer_mixed_input_features(self, X_features, mask):
+        """Selections mixing hits with tracks/clusters: engineer hit features on hit rows only."""
+        if not self.uses_hit_feature_engineering:
+            return X_features
+        elemtype = X_features[..., 0]
+        hit_view = torch.zeros_like(X_features)
+        is_hit = torch.zeros_like(elemtype, dtype=torch.bool)
+        for legacy_code, code in self.hit_element_codes.items():
+            rows = elemtype == code
+            hit_view[rows] = X_features[rows]
+            hit_view[..., 0] = torch.where(rows, torch.full_like(elemtype, legacy_code), hit_view[..., 0])
+            is_hit = is_hit | rows
+        hit_mask = is_hit if mask is None else (mask.bool() & is_hit)
+        engineered = self.feature_engineering(hit_view, hit_mask)[..., X_features.shape[-1] :]
+        engineered = engineered * hit_mask.unsqueeze(-1).to(engineered.dtype)
+        return torch.cat([X_features, engineered.to(X_features.dtype)], dim=-1)
+
+    def _run_backbone(self, x, mask, initial_embedding, X_features, backbone=None, source_id=None):
         backbone = self.backbone if backbone is None else backbone
         embeddings = []
         if len(backbone) == 0:
             embeddings.append(x)
             return embeddings
+        if self.track_calo_entry is not None:
+            X_features = self.track_calo_entry(X_features, source_id)
+        if self.cluster_centroid is not None:
+            X_features = self.cluster_centroid(X_features)
+
+        is_heptv2 = self.conv_type == ModelType.HEPTV2
+        heptv2_kwargs = {}
+        if is_heptv2 and self.config.heptv2.deterministic_hashing:
+            heptv2_kwargs["fixed_coords"] = fixed_point_coordinates(X_features)
+            if (
+                self.config.heptv2.pack_padding
+                and mask is not None
+                and (not self.training or self.config.heptv2.dropout_ff == 0)
+                and not torch.onnx.is_in_onnx_export()
+            ):
+                heptv2_kwargs["padding_layout"] = heptv2_padding_layout(mask, self.config.heptv2.block_size)
+        if is_heptv2 and self.config.heptv2.share_position_embedding and backbone[0].pe_func is not None:
+            coords = float_coordinates(X_features, heptv2_kwargs.get("fixed_coords")).reshape(-1, 2)
+            if (layout := heptv2_kwargs.get("padding_layout")) is not None:
+                coords = coords.index_select(0, layout.active_tokens)
+            heptv2_kwargs["shared_position_embedding"] = backbone[0].pe_func(coords)
+        checkpoint_heptv2 = is_heptv2 and self.config.heptv2.activation_checkpointing and self.training and torch.is_grad_enabled()
 
         for conv in backbone:
-            if self.conv_type in [ModelType.LITEPT, ModelType.HEPT, ModelType.HEPTV2]:
+            if checkpoint_heptv2:
+                # Passing the module directly also supports frozen inputs and DDP.
+                x = checkpoint(conv, x, mask, X_features, use_reentrant=False, preserve_rng_state=True, **heptv2_kwargs)
+            elif is_heptv2:
+                x = conv(x, mask, X_features, **heptv2_kwargs)
+            elif self.conv_type in (ModelType.LITEPT, ModelType.HEPT):
                 x = conv(x, mask, X_features)
             else:
                 x = conv(x, mask, initial_embedding)
@@ -1717,38 +1901,38 @@ class MLPF(nn.Module):
             representations.extend(jagged_to_dense(embedding, valid_mask) for embedding in common_embeddings)
         return representations
 
-    def encode_backbone(self, X_features, mask):
+    def encode_backbone(self, X_features, mask, source_id=None):
         X_features = self._engineer_input_features(X_features, mask)
         if self.use_detector_backbone:
-            x = self._encode_inputs(X_features, mask=mask)
+            x = self._encode_inputs(X_features, mask=mask, source_id=source_id)
             embeddings = self._run_detector_backbone_layers(x, mask, X_features)
             return embeddings[-1]
         if self.use_split_backbone:
-            x = self._encode_inputs(X_features, mask=mask, encoder=self._nn0_id)
+            x = self._encode_inputs(X_features, mask=mask, encoder=self._nn0_id, source_id=source_id)
             x = self._prepare_backbone_input(x, mask)
-            embeddings = self._run_backbone(x, mask, x, X_features, backbone=self._backbone_id)
+            embeddings = self._run_backbone(x, mask, x, X_features, backbone=self._backbone_id, source_id=source_id)
         else:
-            x = self._encode_inputs(X_features, mask=mask)
+            x = self._encode_inputs(X_features, mask=mask, source_id=source_id)
             x = self._prepare_backbone_input(x, mask)
-            embeddings = self._run_backbone(x, mask, x, X_features)
+            embeddings = self._run_backbone(x, mask, x, X_features, source_id=source_id)
         return self._restore_backbone_output(self._collect_representation(embeddings), mask)
 
-    def encode_backbone_layers(self, X_features, mask):
+    def encode_backbone_layers(self, X_features, mask, source_id=None):
         """Return the input encoding and each successive backbone representation."""
         X_features = self._engineer_input_features(X_features, mask)
         if self.use_detector_backbone:
-            x = self._encode_inputs(X_features, mask=mask)
+            x = self._encode_inputs(X_features, mask=mask, source_id=source_id)
             return [x, *self._run_detector_backbone_layers(x, mask, X_features)]
         if self.use_split_backbone:
-            x = self._encode_inputs(X_features, mask=mask, encoder=self._nn0_id)
+            x = self._encode_inputs(X_features, mask=mask, encoder=self._nn0_id, source_id=source_id)
             backbone = self._backbone_id
         else:
-            x = self._encode_inputs(X_features, mask=mask)
+            x = self._encode_inputs(X_features, mask=mask, source_id=source_id)
             backbone = self.backbone
         x = self._prepare_backbone_input(x, mask)
         representations = [x]
         if len(backbone) > 0:
-            representations.extend(self._run_backbone(x, mask, x, X_features, backbone=backbone))
+            representations.extend(self._run_backbone(x, mask, x, X_features, backbone=backbone, source_id=source_id))
         return [self._restore_backbone_output(representation, mask) for representation in representations]
 
     @property
@@ -1776,27 +1960,27 @@ class MLPF(nn.Module):
         return self.regression_norm
 
     # @torch.compile
-    def forward(self, X_features, mask):
+    def forward(self, X_features, mask, source_id=None):
         if self.output_mode == OutputMode.SET:
-            return self.set_decoder(self.encode_backbone(X_features, mask), mask, X_features)
+            return self.set_decoder(self.encode_backbone(X_features, mask, source_id=source_id), mask, X_features)
 
         X_features = self._engineer_input_features(X_features, mask)
         if self.use_split_backbone:
-            x_id = self._encode_inputs(X_features, mask=mask, encoder=self._nn0_id)
-            x_reg = self._encode_inputs(X_features, mask=mask, encoder=self._nn0_reg)
+            x_id = self._encode_inputs(X_features, mask=mask, encoder=self._nn0_id, source_id=source_id)
+            x_reg = self._encode_inputs(X_features, mask=mask, encoder=self._nn0_reg, source_id=source_id)
             x_id = self._prepare_backbone_input(x_id, mask)
             x_reg = self._prepare_backbone_input(x_reg, mask)
-            embeddings_id = self._run_backbone(x_id, mask, x_id, X_features, backbone=self._backbone_id)
-            embeddings_reg = self._run_backbone(x_reg, mask, x_reg, X_features, backbone=self._backbone_reg)
+            embeddings_id = self._run_backbone(x_id, mask, x_id, X_features, backbone=self._backbone_id, source_id=source_id)
+            embeddings_reg = self._run_backbone(x_reg, mask, x_reg, X_features, backbone=self._backbone_reg, source_id=source_id)
             final_embedding_cls = self._restore_backbone_output(self._collect_representation(embeddings_id), mask)
             final_embedding_reg = self._restore_backbone_output(self._collect_representation(embeddings_reg), mask)
         else:
-            x = self._encode_inputs(X_features, mask=mask)
+            x = self._encode_inputs(X_features, mask=mask, source_id=source_id)
             if self.use_detector_backbone:
                 final_embedding = self._run_detector_backbone_layers(x, mask, X_features)[-1]
             else:
                 x = self._prepare_backbone_input(x, mask)
-                backbone_embeddings = self._run_backbone(x, mask, x, X_features)
+                backbone_embeddings = self._run_backbone(x, mask, x, X_features, source_id=source_id)
                 final_embedding = self._restore_backbone_output(self._collect_representation(backbone_embeddings), mask)
 
             if self.task_queries:
@@ -1837,10 +2021,10 @@ class MLPF(nn.Module):
 
         return preds_binary_particle, preds_pid, preds_momentum, preds_pu
 
-    def predict_particles(self, X_features, mask):
+    def predict_particles(self, X_features, mask, source_id=None):
         from mlpf.model.utils import unpack_predictions
 
-        ypred_raw = self.forward(X_features, mask)
+        ypred_raw = self.forward(X_features, mask, source_id=source_id)
         ypred_raw = [y.to(torch.float32) for y in ypred_raw]
 
         if self.output_mode == OutputMode.SET:

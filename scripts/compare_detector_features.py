@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Compare ttbar parquet and ArrayRecord TFDS features with explicit column semantics."""
+"""Compare parquet and ArrayRecord TFDS features across samples with explicit column semantics.
+
+One figure column per sample, given as --parquet/--tfds LABEL[:DETECTOR]=PATH in plotting order;
+DETECTOR (default LABEL) selects the feature layout. Columns can be detectors (ttbar on ColliderML,
+CLIC, CLD, IDEA, ILD, MAIA; see scripts/run_detector_feature_comparison.sh) or samples of one detector,
+e.g. --tfds ttbar_pu0:colliderml=... --tfds zprime_pu0:colliderml=...
+"""
+
 import argparse
 from collections import defaultdict
 from collections import Counter
@@ -18,9 +25,8 @@ import tensorflow_datasets as tfds  # noqa: E402
 from mlpf.conf import EDM4HEP, X_FEATURES, ParticleFeatures  # noqa: E402
 from mlpf.jet_utils import _match_jets_event  # noqa: E402
 
-
-DETECTORS = ["colliderml", "clic", "cld", "idea", "maia"]
-COLORS = ["#a23b72", "#0072b2", "#d55e00", "#009e73", "#9467bd"]
+DETECTORS = ["colliderml", "clic", "cld", "idea", "maia", "ild"]
+COLORS = ["#a23b72", "#0072b2", "#d55e00", "#009e73", "#9467bd", "#e69f00", "#56b4e9", "#8c564b", "#cc79a7", "#7f7f7f", "#bcbd22", "#17becf"]
 LABELS = np.array([0, 211, 130, 22, 11, 13])
 CML_TRACK = [
     "elemtype",
@@ -48,12 +54,40 @@ def matrix(value, width):
     return arr.reshape(-1, width) if arr.size else np.empty((0, width))
 
 
+SHARED_PF_FEATURES = ("X", "ytarget", "ycand", "genmet", "genjets", "targetjets")
+
+
+def shared_pf_features(features):
+    """Restrict a builder's features to the PF fields every detector provides.
+
+    Builders can add detector-specific fields (for example ColliderML's event_id and pileup
+    reference); the serialization check only covers the fields the comparison encodes.
+    """
+    return tfds.features.FeaturesDict({key: features[key] for key in SHARED_PF_FEATURES if key in features})
+
+
+def idea_track_description(path):
+    """Describe the IDEA track source recorded by postprocessing in the first Parquet file."""
+    path = Path(path)
+    files = sorted(path.glob("*.parquet")) if path.is_dir() else [path]
+    sources = set()
+    if files and "metadata_track_source" in ak.metadata_from_parquet(files[0])["form"].fields:
+        data = ak.from_parquet(files[0], columns=["metadata_track_source"])
+        sources = {str(value) for value in ak.to_list(data["metadata_track_source"])}
+    if sources == {"ggtf_genfit"}:
+        return "IDEA tracks are fitted GGTF/GenFit tracks"
+    if sources == {"truth_seeded"}:
+        return "IDEA tracks are truth-seeded proxies"
+    return "The IDEA track source is not recorded in the Parquet files"
+
+
 def parquet_events(paths, limit, width):
     count = 0
+    wanted = ("X_track", "X_cluster", "ytarget_track", "ytarget_cluster", "ycand_track", "ycand_cluster", "genmet", "genjet", "targetjet")
     for path in paths:
-        data = ak.from_parquet(path)
+        # Native hit matrices can dominate ILD files; these plots only use PF inputs.
+        data = ak.from_parquet(path, columns=list(wanted))
         for index in range(len(data["X_track"])):
-            wanted = ("X_track", "X_cluster", "ytarget_track", "ytarget_cluster", "ycand_track", "ycand_cluster", "genmet", "genjet", "targetjet")
             event = {key: ak.to_numpy(data[key][index]) for key in wanted if key in data.fields}
             xt = np.asarray(event["X_track"])
             xc = np.asarray(event["X_cluster"])
@@ -108,6 +142,7 @@ def jet_matching_values(genjets, targetjets, match_dr):
         "matched_gen_pt": gen[gi, 0],
         "matched_gen_eta": gen[gi, 1],
         "pt_ratio": target[ti, 0] / gen[gi, 0],
+        "energy_ratio": np.divide(target[ti, 3], gen[gi, 3], out=np.full(len(gi), np.nan), where=gen[gi, 3] > 0),
     }
 
 
@@ -127,7 +162,7 @@ def collect(events, detector, features=None, match_dr=0.1):
         "cluster_et_kinematics_failures": 0,
         "target_energy_below_momentum": 0,
     }
-    track_names = CML_TRACK if detector == "colliderml" else EDM4HEP.TrackFeatures.get_names()
+    track_names = CML_TRACK if detector == "colliderml" else EDM4HEP.DETECTORS[detector].track_feature_names()
     cluster_names = EDM4HEP.ClusterFeatures.get_names()
     y_names = ParticleFeatures.get_names()
 
@@ -171,6 +206,7 @@ def collect(events, detector, features=None, match_dr=0.1):
         for kind, code, names in (("track", 1, track_names), ("cluster", 2, cluster_names)):
             rows = x[x[:, 0] == code]
             add(f"event/n_{kind}", len(rows))
+            add(f"event/n_target_{kind}", np.count_nonzero(y[x[:, 0] == code, 0]))
             # ColliderML's narrower layout has no columns for the trailing EDM4hep cluster features
             for col, name in enumerate(names[: x.shape[1]]):
                 if not name.startswith("unused") and name != "elemtype":
@@ -212,6 +248,8 @@ def stats(arr):
         "zero_fraction": float(np.mean(finite == 0)) if len(finite) else None,
         "min": float(finite.min()) if len(finite) else None,
         "max": float(finite.max()) if len(finite) else None,
+        "mean": float(finite.mean()) if len(finite) else None,
+        "quantiles_16_50_84": np.quantile(finite, [0.16, 0.5, 0.84]).tolist() if len(finite) else [],
         "quantiles_01_50_99": np.quantile(finite, [0.01, 0.5, 0.99]).tolist() if len(finite) else [],
     }
 
@@ -247,28 +285,44 @@ def verify_persisted_colliderml(parquet_path, tfds_path, detector="colliderml"):
     }
 
 
-def layout_comparison_figure(fig, axes, title, synthetic=False):
-    """Reserve a fixed-height header, including on short one-row sheets."""
+def parse_column(spec):
+    """'LABEL[:DETECTOR]=PATH' -> (label, detector, path); the detector defaults to the label."""
+    name, path = spec.split("=", 1)
+    label, _, detector = name.partition(":")
+    detector = detector or label
+    if detector not in DETECTORS:
+        raise ValueError(f"unknown detector {detector!r} in {spec!r} (known: {DETECTORS})")
+    return label, detector, path
+
+
+def color(col):
+    return COLORS[col % len(COLORS)]
+
+
+def layout_comparison_figure(fig, axes, title, synthetic=False, columns=None):
+    """Reserve a fixed-height header, including on short one-row sheets. columns: [(label, detector)], default DETECTORS."""
+    columns = columns if columns is not None else [(d, d) for d in DETECTORS]
     height = fig.get_figheight()
     fig.tight_layout(rect=(0, 0, 1, 1 - 0.85 / height))
     main_title = fig.suptitle(title, fontsize=12, y=1 - 0.12 / height, va="top")
     column_titles = []
-    for detector, ax in zip(DETECTORS, axes[0]):
-        label = detector.upper() + (" (SYNTHETIC)" if detector == "colliderml" and synthetic else "")
+    for (name, detector), ax in zip(columns, axes[0]):
+        label = name.upper() + (" (SYNTHETIC)" if detector == "colliderml" and synthetic else "")
         position = ax.get_position()
         column_titles.append(fig.text((position.x0 + position.x1) / 2, 1 - 0.48 / height, label, ha="center", va="top", fontweight="bold"))
     return main_title, column_titles
 
 
-def plot_group(datasets, keys, title, path, synthetic):
-    fig, axes = plt.subplots(len(keys), len(DETECTORS), figsize=(4 * len(DETECTORS), max(3.6, 2.35 * len(keys))), squeeze=False)
+def plot_group(datasets, keys, title, path, columns, synthetic):
+    labels = [label for label, _ in columns]
+    fig, axes = plt.subplots(len(keys), len(labels), figsize=(4 * len(labels), max(3.6, 2.35 * len(keys))), squeeze=False)
     for row, key in enumerate(keys):
-        arrays = [datasets.get(d, {}).get(key, np.array([])) for d in DETECTORS]
+        arrays = [datasets.get(d, {}).get(key, np.array([])) for d in labels]
         finite = [a[np.isfinite(a)] for a in arrays]
         pooled = np.concatenate(finite)
         if not len(pooled):
             continue
-        # Give every detector equal influence on the visible range even when
+        # Give every sample equal influence on the visible range even when
         # their object multiplicities differ by orders of magnitude.
         lo = min(np.quantile(arr, 0.005) for arr in finite if len(arr))
         hi = max(np.quantile(arr, 0.995) for arr in finite if len(arr))
@@ -284,11 +338,11 @@ def plot_group(datasets, keys, title, path, synthetic):
         edges = np.arange(-0.5, 6.5) if categorical else np.linspace(lo, hi, 51)
         if log_x:
             edges = scale * np.expm1(np.linspace(np.log1p(lo / scale), np.log1p(hi / scale), 51))
-        for col, (detector, arr, ax) in enumerate(zip(DETECTORS, finite, axes[row])):
+        for col, (arr, ax) in enumerate(zip(finite, axes[row])):
             if len(arr):
                 counts, _ = np.histogram(arr, edges)
                 fractions = counts / len(arr)
-                ax.stairs(fractions, edges, color=COLORS[col], linewidth=1.4)
+                ax.stairs(fractions, edges, color=color(col), linewidth=1.4)
                 outside = np.mean((arr < lo) | (arr > hi))
                 annotation = f"n={len(arr):,}" if categorical else f"n={len(arr):,}\nmedian={np.median(arr):.3g}\noutside={outside:.1%}"
                 ax.text(
@@ -315,8 +369,8 @@ def plot_group(datasets, keys, title, path, synthetic):
         ymax = max(ax.get_ylim()[1] for ax in axes[row])
         for ax in axes[row]:
             ax.set_ylim(0, ymax)
-    layout_comparison_figure(fig, axes, title + " — shared bins/axes; union of detector 0.5–99.5% ranges", synthetic)
-    fig.savefig(path, dpi=130)
+    layout_comparison_figure(fig, axes, title + " — shared bins/axes; union of per-column 0.5–99.5% ranges", synthetic, columns)
+    fig.savefig(path, dpi=130, bbox_inches="tight")
     plt.close(fig)
 
 
@@ -337,8 +391,9 @@ def binned_fraction(values, matched, edges):
     return fraction, center - half, center + half, passed, total
 
 
-def plot_jet_matching(datasets, stage, path, match_dr):
-    fig, axes = plt.subplots(5, len(DETECTORS), figsize=(4 * len(DETECTORS), 13), squeeze=False)
+def plot_jet_matching(datasets, stage, path, match_dr, columns, process="ttbar"):
+    labels = [label for label, _ in columns]
+    fig, axes = plt.subplots(6, len(labels), figsize=(4 * len(labels), 15), squeeze=False)
     all_pt = np.concatenate([v["jetmatch/gen_pt"] for v in datasets.values()])
     all_eta = np.concatenate([v["jetmatch/gen_eta"] for v in datasets.values()])
     all_target_pt = np.concatenate([v["jetmatch/target_pt"] for v in datasets.values()])
@@ -350,7 +405,7 @@ def plot_jet_matching(datasets, stage, path, match_dr):
     eta_edges = np.linspace(-eta_max, eta_max, 13)
     response_edges = np.linspace(0.5, 1.5, 81)
     summaries = {}
-    for col, detector in enumerate(DETECTORS):
+    for col, detector in enumerate(labels):
         if detector not in datasets:
             for ax in axes[:, col]:
                 ax.text(0.5, 0.5, "Unavailable", transform=ax.transAxes, ha="center")
@@ -358,7 +413,7 @@ def plot_jet_matching(datasets, stage, path, match_dr):
         data = datasets[detector]
         ratio = data["jetmatch/pt_ratio"]
         counts = np.histogram(ratio, response_edges)[0]
-        axes[0, col].stairs(counts / max(len(ratio), 1), response_edges, color=COLORS[col])
+        axes[0, col].stairs(counts / max(len(ratio), 1), response_edges, color=color(col))
         axes[0, col].axvline(1, color="black", linestyle=":", linewidth=1)
         axes[0, col].set_xlim(0.5, 1.5)
         axes[0, col].set_xlabel(r"Matched $p_T^{target}/p_T^{gen}$")
@@ -380,8 +435,26 @@ def plot_jet_matching(datasets, stage, path, match_dr):
             "target_jets": len(data["jetmatch/target_pt"]),
             "matched_pairs": len(ratio),
             "pt_ratio": stats(ratio),
+            "energy_ratio": stats(data["jetmatch/energy_ratio"]),
             "bins": {},
         }
+        energy_ratio = data["jetmatch/energy_ratio"]
+        energy_counts = np.histogram(energy_ratio, response_edges)[0]
+        axes[5, col].stairs(energy_counts / max(len(energy_ratio), 1), response_edges, color=color(col))
+        axes[5, col].axvline(1, color="black", linestyle=":", linewidth=1)
+        axes[5, col].set_xlim(0.5, 1.5)
+        axes[5, col].set_xlabel(r"Matched $E^{target}/E^{gen}$")
+        if len(energy_ratio):
+            outside_energy = np.mean((energy_ratio < 0.5) | (energy_ratio > 1.5))
+            axes[5, col].text(
+                0.98,
+                0.95,
+                f"median={np.nanmedian(energy_ratio):.3f}\noutside={outside_energy:.1%}",
+                transform=axes[5, col].transAxes,
+                ha="right",
+                va="top",
+                fontsize=8,
+            )
         for dim, edges, response_row, fraction_row in (("pt", pt_edges, 1, 3), ("eta", eta_edges, 2, 4)):
             centers = np.sqrt(edges[:-1] * edges[1:]) if dim == "pt" else (edges[:-1] + edges[1:]) / 2
             matched_x = data[f"jetmatch/matched_gen_{dim}"]
@@ -392,8 +465,8 @@ def plot_jet_matching(datasets, stage, path, match_dr):
                 if len(selected):
                     quantiles[index] = np.quantile(selected, [0.16, 0.5, 0.84])
             ax = axes[response_row, col]
-            ax.plot(centers, quantiles[:, 1], "o-", color=COLORS[col], markersize=3)
-            ax.fill_between(centers, quantiles[:, 0], quantiles[:, 2], color=COLORS[col], alpha=0.2)
+            ax.plot(centers, quantiles[:, 1], "o-", color=color(col), markersize=3)
+            ax.fill_between(centers, quantiles[:, 0], quantiles[:, 2], color=color(col), alpha=0.2)
             ax.axhline(1, color="black", linestyle=":", linewidth=1)
             ax.set_xlabel(r"Genjet $p_T$ [GeV]" if dim == "pt" else r"Genjet $\eta$")
             for collection, style, label in (("gen", "-", "Genjet efficiency"), ("target", "--", "Targetjet purity")):
@@ -401,8 +474,8 @@ def plot_jet_matching(datasets, stage, path, match_dr):
                     data[f"jetmatch/{collection}_{dim}"], data[f"jetmatch/{collection}_matched"], edges
                 )
                 ax = axes[fraction_row, col]
-                ax.plot(centers, fraction, style, color=COLORS[col], label=label, marker="o", markersize=3)
-                ax.fill_between(centers, lower, upper, color=COLORS[col], alpha=0.12)
+                ax.plot(centers, fraction, style, color=color(col), label=label, marker="o", markersize=3)
+                ax.fill_between(centers, lower, upper, color=color(col), alpha=0.12)
                 summaries[detector]["bins"][f"{collection}_{dim}"] = {"edges": edges.tolist(), "matched": passed.tolist(), "total": total.tolist()}
             axes[fraction_row, col].set_ylim(0, 1.05)
             axes[fraction_row, col].set_xlabel(r"Jet $p_T$ [GeV] (each collection)" if dim == "pt" else r"Jet $\eta$ (each collection)")
@@ -412,26 +485,70 @@ def plot_jet_matching(datasets, stage, path, match_dr):
                     axes[row, col].set_xscale("log")
         axes[3, col].legend(fontsize=8, loc="lower right")
     for row, label in enumerate(
-        ("Fraction / bin", "pT ratio: median, 16–84%", "pT ratio: median, 16–84%", "Matched fraction (68% Wilson)", "Matched fraction (68% Wilson)")
+        (
+            "Fraction / bin",
+            "pT ratio: median, 16–84%",
+            "pT ratio: median, 16–84%",
+            "Matched fraction (68% Wilson)",
+            "Matched fraction (68% Wilson)",
+            "Fraction / bin",
+        )
     ):
         axes[row, 0].set_ylabel(label)
-        if row < 3:
+        if row < 3 or row == 5:
             upper = max(ax.get_ylim()[1] for ax in axes[row])
             lower = min(ax.get_ylim()[0] for ax in axes[row])
             for ax in axes[row]:
-                ax.set_ylim(0, upper) if row == 0 else ax.set_ylim(min(0.9, lower), max(1.1, upper))
+                ax.set_ylim(0, upper) if row in (0, 5) else ax.set_ylim(min(0.9, lower), max(1.1, upper))
         for ax in axes[row]:
             ax.grid(alpha=0.2)
-    layout_comparison_figure(fig, axes, f"ttbar • {stage} • genjet ↔ targetjet: one-to-one ΔR < {match_dr:g}; no pT response cut")
-    fig.savefig(path, dpi=130)
+    layout_comparison_figure(
+        fig, axes, f"{process} • {stage} • genjet ↔ targetjet: one-to-one ΔR < {match_dr:g}; no pT response cut", columns=columns
+    )
+    fig.savefig(path, dpi=130, bbox_inches="tight")
     plt.close(fig)
     return summaries
 
 
+def plot_jet_spectra(datasets, stage, path, columns, process):
+    """Overlay target and generator jets, preserving their yield per event."""
+    fig, axes = plt.subplots(4, len(columns), figsize=(4 * len(columns), 10.5), squeeze=False)
+    for row, (feature, xlabel) in enumerate((("pt", "Jet pT [GeV]"), ("eta", "Jet eta"), ("phi", "Jet phi [rad]"), ("energy", "Jet energy [GeV]"))):
+        pooled = np.concatenate([data[f"{kind}/{feature}"] for data in datasets.values() for kind in ("genjets", "targetjets")])
+        pooled = pooled[np.isfinite(pooled)]
+        if not len(pooled):
+            continue
+        lo, hi = pooled.min(), pooled.max()
+        if lo == hi:
+            lo, hi = lo - 0.5, hi + 0.5
+        edges = np.linspace(lo, hi, 51)
+        for col, (label, _) in enumerate(columns):
+            data = datasets[label]
+            events = len(data["event/n_genjets"])
+            for kind, legend, linecolor in (("genjets", "Generator truth", "black"), ("targetjets", "Target", color(col))):
+                counts = np.histogram(data[f"{kind}/{feature}"], edges)[0]
+                axes[row, col].stairs(counts / max(events, 1), edges, label=legend, color=linecolor)
+            axes[row, col].set_xlabel(xlabel)
+            axes[row, col].set_xlim(lo, hi)
+            axes[row, col].grid(alpha=0.2)
+            if row == 0:
+                axes[row, col].legend(fontsize=8)
+        ymax = max(ax.get_ylim()[1] for ax in axes[row])
+        for ax in axes[row]:
+            ax.set_ylim(0, ymax)
+        axes[row, 0].set_ylabel("Jets / event / bin")
+    layout_comparison_figure(fig, axes, f"{process} • {stage} • target versus generator truth jet spectra", columns=columns)
+    fig.savefig(path, dpi=130, bbox_inches="tight")
+    plt.close(fig)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--parquet", action="append", default=[], help="detector=directory")
-    parser.add_argument("--tfds", action="append", default=[], help="detector=version-directory")
+    parser.add_argument("--parquet", action="append", default=[], help="label[:detector]=directory (one figure column each, in order)")
+    parser.add_argument("--tfds", action="append", default=[], help="label[:detector]=version-directory (one figure column each, in order)")
+    parser.add_argument("--process", default="ttbar", help="process name in the sheet titles")
+    parser.add_argument("--title", default="ttbar detector feature comparison", help="report page title")
+    parser.add_argument("--note", help="report intro paragraph (default: the ttbar detector comparison note)")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--num-events", type=int, default=100)
     parser.add_argument("--split", default="test")
@@ -457,8 +574,9 @@ def main():
         "cluster": EDM4HEP.ClusterFeatures.get_names(),
         "target": ParticleFeatures.get_names(),
     }
-    tfds_paths = dict(spec.split("=", 1) for spec in args.tfds)
-    parquet_paths = dict(spec.split("=", 1) for spec in args.parquet)
+    tfds_paths = {label: path for label, _, path in map(parse_column, args.tfds)}
+    parquet_paths = {label: path for label, _, path in map(parse_column, args.parquet)}
+    detector_comparison = any(detector != "colliderml" for _, detector, _ in map(parse_column, args.parquet + args.tfds))
     if args.verify_colliderml_roundtrip:
         report["colliderml_persisted_roundtrip"] = verify_persisted_colliderml(parquet_paths["colliderml"], tfds_paths["colliderml"])
         print("Persisted ColliderML roundtrip:", report["colliderml_persisted_roundtrip"], flush=True)
@@ -468,10 +586,9 @@ def main():
     images = []
     for stage, specs in (("parquet", args.parquet), ("tfds", args.tfds)):
         datasets = {}
+        columns = []
         for spec in specs:
-            detector, path = spec.split("=", 1)
-            if detector not in DETECTORS:
-                raise ValueError(detector)
+            label, detector, path = parse_column(spec)
             paths = sorted(Path(path).glob("*.parquet")) if stage == "parquet" else [Path(path)]
             if not paths:
                 raise FileNotFoundError(path)
@@ -480,19 +597,29 @@ def main():
                 if stage == "parquet"
                 else tfds_events(path, args.num_events, args.split, args.seed)
             )
-            features = tfds.builder_from_directory(tfds_paths[detector]).info.features if stage == "parquet" and detector in tfds_paths else None
+            features = (
+                shared_pf_features(tfds.builder_from_directory(tfds_paths[label]).info.features)
+                if stage == "parquet" and label in tfds_paths
+                else None
+            )
             values, checks = collect(events, detector, features, args.jet_match_dr)
-            datasets[detector] = values
-            report["samples"][f"{stage}/{detector}"] = {
+            datasets[label] = values
+            columns.append((label, detector))
+            report["samples"][f"{stage}/{label}"] = {
                 "paths": [str(p) for p in paths],
                 "checks": checks,
                 "features": {k: stats(v) for k, v in values.items()},
             }
-            print(stage, detector, checks, flush=True)
+            print(stage, label, checks, flush=True)
         if not datasets:
             continue
         filename = f"{stage}_jet_matching.png"
-        report.setdefault("jet_matching", {})[stage] = plot_jet_matching(datasets, stage, args.output_dir / filename, args.jet_match_dr)
+        report.setdefault("jet_matching", {})[stage] = plot_jet_matching(
+            datasets, stage, args.output_dir / filename, args.jet_match_dr, columns, args.process
+        )
+        images.append(filename)
+        filename = f"{stage}_jet_spectra.png"
+        plot_jet_spectra(datasets, stage, args.output_dir / filename, columns, args.process)
         images.append(filename)
         allkeys = sorted(set().union(*(v.keys() for v in datasets.values())))
         for group in ("event", "track", "cluster", "target", "genjets", "targetjets", "diagnostic"):
@@ -507,17 +634,28 @@ def main():
             keys = first + [key for key in keys if key not in first]
             for start in range(0, len(keys), 6):
                 filename = f"{stage}_{group}_{start // 6 + 1}.png"
-                plot_group(datasets, keys[start : start + 6], f"ttbar • {stage} • {group}", args.output_dir / filename, args.colliderml_synthetic)
+                plot_group(
+                    datasets,
+                    keys[start : start + 6],
+                    f"{args.process} • {stage} • {group}",
+                    args.output_dir / filename,
+                    columns,
+                    args.colliderml_synthetic,
+                )
                 images.append(filename)
     (args.output_dir / "summary.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
-    note = (
+    note = args.note or (
         "ColliderML is SYNTHETIC: this validates schema and plumbing only."
         if args.colliderml_synthetic
-        else "ColliderML: pp ttbar; CLIC/CLD/IDEA: ee ttbar at 380/365/365 GeV; MAIA: muon-collider ttbar. Shape agreement is not expected."
+        else "ColliderML: pp ttbar; CLIC/CLD/IDEA/ILD: ee ttbar at 380/365/365/365 GeV; MAIA: muon-collider ttbar. Shape agreement is not expected."
     )
-    html = "<!doctype html><meta charset='utf-8'><title>ttbar detector comparison</title><style>body{font:16px sans-serif;max-width:1600px;margin:30px auto}img{width:100%}</style>"
-    html += f"<h1>ttbar detector feature comparison</h1><p>{note}</p><p>CLIC uses ee ttbar at 380 GeV; CLD and IDEA use ee ttbar at 365 GeV. IDEA tracks are truth-seeded and candidates are target oracles. ColliderML has no PF baseline. For CLIC/CLD/IDEA, stored TFDS and newly converted ROOT samples are independent; distributions are not an event-matched serialization test. ColliderML and MAIA TFDS are built from the plotted parquet samples. The serialization checks separately verify each parquet event against the TFDS feature encoder/decoder. Targets exclude PDG=0 padding/unassigned rows. Non-finite values are counted in summary.json and excluded from histograms. Tail fractions are shown per panel. Input paths, sample counts, full ranges, quantiles, zero fractions and validation results are in <a href='summary.json'>summary.json</a>.</p>"
-    if (args.output_dir.parent / "event_displays" / "index.html").exists():
+    html = f"<!doctype html><meta charset='utf-8'><title>{args.title}</title><style>body{{font:16px sans-serif;max-width:1600px;margin:30px auto}}img{{width:100%}}</style>"
+    html += f"<h1>{args.title}</h1><p>{note}</p>"
+    if detector_comparison and not args.note:
+        idea_tracks = idea_track_description(parquet_paths["idea"]) if "idea" in parquet_paths else "IDEA is not included"
+        html += f"<p>CLIC uses ee ttbar at 380 GeV; CLD, IDEA and ILD use ee ttbar at 365 GeV. {idea_tracks}, and IDEA candidates are target oracles. ILD dE/dx is not stored and is filled with zero. ColliderML has no PF baseline. For CLIC/CLD/IDEA/ILD, stored TFDS and newly converted ROOT samples are independent; distributions are not an event-matched serialization test. ColliderML and MAIA TFDS are built from the plotted parquet samples. The serialization checks separately verify each parquet event against the TFDS feature encoder/decoder.</p>"
+    html += "<p>Targets exclude PDG=0 padding/unassigned rows. Non-finite values are counted in summary.json and excluded from histograms. Tail fractions are shown per panel. Input paths, sample counts, full ranges, quantiles, zero fractions and validation results are in <a href='summary.json'>summary.json</a>.</p>"
+    if detector_comparison and (args.output_dir.parent / "event_displays" / "index.html").exists():
         html += "<p><a href='../event_displays/index.html'>Five-detector event-display gallery</a>: tracks, clusters, hits and truth guides on a common transverse scale.</p>"
     if "maia" in parquet_paths:
         maia_count = report["samples"]["parquet/maia"]["checks"]["events"]
@@ -527,10 +665,12 @@ def main():
         failures = [gate for gate in validation["gates"] if gate["status"] == "FAIL"]
         html += f"<h2>MAIA physics validation: {validation['overall']}</h2><p>{validation['n_pass']} pass, {validation['n_fail']} fail, {validation['n_warn']} warn. The smoke script runs validation in report mode, so successful pipeline execution does not imply all physics gates passed.</p>"
         html += "<ul>" + "".join(f"<li>{gate['gate_id']} — {gate['title']}: {gate['observed']}</li>" for gate in failures) + "</ul>"
-    html += "<p>Features are matched by meaning, not raw column number. After the first six track columns, ColliderML stores ACTS perigee parameters while the other detectors store EDM4hep track features. GeV is used for momenta and energies; phi is in radians; eta is dimensionless. Positive features spanning several orders of magnitude use a shared symlog x-axis. Every row uses shared bins and y limits, with equal event limits per detector; object histograms count objects, not events.</p>"
-    html += f"<p>Jet matching uses a maximum-cardinality, minimum-ΔR one-to-one assignment within ΔR &lt; {args.jet_match_dr:g}, with wrapped phi and no response cut. Response is targetjet pT / genjet pT; profiles show the median and 16–84% spread for matched pairs versus genjet coordinates. Solid matching-fraction curves use all genjets as denominator (efficiency); dashed curves use all targetjets (purity), each binned in its own coordinates. Shading shows 68% Wilson intervals; empty bins are omitted. Jets retain their original detector-specific clustering and pT cuts. Binned numerator and denominator counts are saved in summary.json.</p>"
-    html += "<p><strong>ColliderML track update:</strong> tanLambda is now derived as sinh(eta), omega uses the nominal 3 T field with the Key4hep 3e-4 conversion factor, and radiusOfInnermostHit is the minimum transverse radius of associated tracker hits. These occupy track columns 10/11/12; the equivalent EDM4hep columns are 11/13/10. The diagnostic compares tanLambda with sinh(eta) for every detector. ColliderML's minimum hit radius and EDM4hep's AtFirstHit reference-point radius are related but not identical definitions.</p>"
-    html += "<p><strong>Existing TFDS edge case:</strong> One sampled CLIC cluster and one sampled CLD cluster have iTheta approximately pi, nonzero energy, and ET=eta=0. They fail the ET=E/cosh(eta) relation after the polar-boundary eta fallback. This was observed in stored 3.2.1 datasets; the newly converted ROOT samples have no such rows.</p>"
+    if detector_comparison:
+        html += "<p>Features are matched by meaning, not raw column number. After the first six track columns, ColliderML stores ACTS perigee parameters while the other detectors store EDM4hep track features.</p>"
+    html += "<p>GeV is used for momenta and energies; phi is in radians; eta is dimensionless. Positive features spanning several orders of magnitude use a shared symlog x-axis. Every row uses shared bins and y limits, with equal event limits per column; object histograms count objects, not events.</p>"
+    html += f"<p>Jet matching uses a maximum-cardinality, minimum-ΔR one-to-one assignment within ΔR &lt; {args.jet_match_dr:g}, with wrapped phi and no response cut. Matched response histograms show targetjet pT / genjet pT and targetjet energy / genjet energy; profiles show the median and 16–84% pT-response spread versus genjet coordinates. Jet spectra are normalized per event, retaining differences in jet yield. Solid matching-fraction curves use all genjets as denominator (efficiency); dashed curves use all targetjets (purity), each binned in its own coordinates. Shading shows 68% Wilson intervals; empty bins are omitted. Jets retain their original detector-specific clustering and pT cuts. Binned numerator and denominator counts are saved in summary.json.</p>"
+    if detector_comparison and not args.note:
+        html += "<p><strong>ColliderML track features:</strong> tanLambda is derived as sinh(eta), omega uses the nominal 3 T field with the Key4hep 3e-4 conversion factor, and radiusOfInnermostHit is the minimum transverse radius of associated tracker hits. These occupy track columns 10/11/12; the equivalent EDM4hep columns are 11/13/10. The diagnostic compares tanLambda with sinh(eta) for every detector. ColliderML's minimum hit radius and EDM4hep's AtFirstHit reference-point radius are related but not identical definitions.</p>"
     html += "<h2>Validation checks</h2><table border='1' cellpadding='6'><tr><th>Sample</th><th>Events</th><th>Non-finite</th><th>Alignment</th><th>Phi normalization</th><th>Jet indices</th><th>p / pt / eta</th><th>ET / E / eta</th><th>Target E &lt; p</th><th>Encoding mismatches</th></tr>"
     for sample, entry in report["samples"].items():
         check = entry["checks"]

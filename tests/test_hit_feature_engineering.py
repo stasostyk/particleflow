@@ -1,3 +1,4 @@
+import pytest
 import torch
 
 from mlpf.conf import EDM4HEP, MLPFConfig
@@ -133,8 +134,9 @@ def make_model_config(dataset, hit_feature_engineering=None, input_dim=None):
     )
 
 
-def test_hit_model_engineers_features_before_input_encoder():
-    config = make_model_config("cld_hits")
+@pytest.mark.parametrize("dataset", ["cld_hits", "colliderml_hits"])
+def test_hit_model_engineers_features_before_input_encoder(dataset):
+    config = make_model_config(dataset)
     model = MLPF(config).eval()
     features, mask = make_hit_input()
     features[..., 1] = 1.0
@@ -158,18 +160,6 @@ def test_non_hit_model_does_not_engineer_features():
 
     assert not model.uses_hit_feature_engineering
     assert model.raw_input_dim == model.input_dim == config.input_dim
-
-
-def test_hit_model_reconstructs_legacy_elemtype_from_subdetector():
-    config = make_model_config("cld_hits", hit_feature_engineering={"enabled": False})
-    model = MLPF(config)
-    features, mask = make_hit_input()
-    features[..., 0] = 2  # TFDS 3.2.0 postprocessing mistake
-
-    corrected = model._engineer_input_features(features, mask)
-
-    torch.testing.assert_close(corrected[0, :2, 0], torch.tensor([1.0, 2.0]))
-    torch.testing.assert_close(features[..., 0], torch.full_like(features[..., 0], 2))
 
 
 def test_hit_feature_blocks_are_independently_toggleable():

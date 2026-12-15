@@ -1,6 +1,9 @@
 import os
+import hashlib
+from pathlib import Path
 
-from mlpf.conf import EDM4HEP, ParticleFeatures as GenFeatures
+
+from mlpf.conf import EDM4HEP, KEY4HEP_TRACKER_HITS, ParticleFeatures as GenFeatures
 
 from mlpf.data.target_building import (  # noqa: F401  (re-exported for existing key4hep callers)
     SparseMatrixCOO,
@@ -8,6 +11,7 @@ from mlpf.data.target_building import (  # noqa: F401  (re-exported for existing
     map_pdgid_to_candid,
     map_charged_to_neutral,
     map_neutral_to_charged,
+    represented_pid,
     sanitize,
     weighted_avg_and_std,
     filter_adj,
@@ -18,6 +22,7 @@ from mlpf.data.target_building import (  # noqa: F401  (re-exported for existing
     assign_genparticles_to_obj_and_merge,
     visibility_mask,
 )
+from mlpf.data.full_targets import TruthLinks, build_full_targets, parents_from_daughters
 
 # Set these before importing numerical libraries to avoid OpenBLAS thread-init failures.
 os.environ["OMP_NUM_THREADS"] = "1"
@@ -39,6 +44,23 @@ import tqdm
 import uproot
 import vector
 from scipy.sparse import coo_matrix
+
+from mlpf.data.key4hep.idea_tracks import (
+    TRACK_PT_PER_TESLA_MM,
+    TRACK_SOURCE,
+    PROXY_TRACK_SOURCE,
+    TRACK_COLLECTION,
+    TRACK_QUALITY_POLICY,
+    TRACK_TRUTH_POLICY,
+    TRACK_TRUTH_MIN_PURITY,
+    TRACK_HIT_COLLECTIONS,
+    TRACK_HIT_LINKS,
+    fitted_track_selection,
+    fitted_track_truth,
+    preferred_track_representatives,
+    validate_track_provenance,
+)
+from mlpf.data.key4hep.ild import PROVENANCE as ILD_PROVENANCE, pfo_representatives, track_truth as ild_track_truth
 
 # Type aliases for clarity
 
@@ -69,13 +91,14 @@ class EventRecord:
     X_hit_calo: np.ndarray
     ytarget_track: np.ndarray
     ytarget_cluster: np.ndarray
-    ytarget_hit_tracker: np.ndarray
-    ytarget_hit_calo: np.ndarray
     ycand_track: np.ndarray
     ycand_cluster: np.ndarray
     genmet: float
     genjet: np.ndarray
     targetjet: np.ndarray
+    # per ytarget row: the target's class changed charge to fit its element (see represented_pid)
+    ytarget_track_charge_flip: np.ndarray
+    ytarget_cluster_charge_flip: np.ndarray
 
     def keys(self):
         return self.__dataclass_fields__.keys()
@@ -111,23 +134,10 @@ use_surrogate_ancestors = True
 track_coll = "SiTracks_Refitted"
 mc_coll = "MCParticles"
 
-tracker_hit_relations = {
-    "ITrackerHits": "InnerTrackerBarrelHitsRelations",
-    "ITrackerEndcapHits": "InnerTrackerEndcapHitsRelations",
-    "OTrackerHits": "OuterTrackerBarrelHitsRelations",
-    "OTrackerEndcapHits": "OuterTrackerEndcapHitsRelations",
-    "VXDEndcapTrackerHits": "VXDEndcapTrackerHitRelations",
-    "VXDTrackerHits": "VXDTrackerHitRelations",
-}
-
-tracker_hit_sim = {
-    "ITrackerHits": "InnerTrackerBarrelCollection",
-    "ITrackerEndcapHits": "InnerTrackerEndcapCollection",
-    "OTrackerHits": "OuterTrackerBarrelCollection",
-    "OTrackerEndcapHits": "OuterTrackerEndcapCollection",
-    "VXDEndcapTrackerHits": "VertexEndcapCollection",
-    "VXDTrackerHits": "VertexBarrelCollection",
-}
+# CLIC/CLD names, for the tools that read them from here; process_one_file takes each
+# detector's names from its EDM4HEP.Detector
+tracker_hit_relations = {hits: relation for hits, (relation, _) in KEY4HEP_TRACKER_HITS.items()}
+tracker_hit_sim = {hits: sim for hits, (_, sim) in KEY4HEP_TRACKER_HITS.items()}
 
 # the feature matrices will be saved in this order
 particle_feature_order = GenFeatures.get_names()
@@ -214,8 +224,7 @@ def deltar(eta1: float, phi1: float, eta2: float, phi2: float) -> float:
 
 
 def track_pt(omega: np.ndarray, b_field: float) -> np.ndarray:
-    a = 3 * 10**-4
-    return a * np.abs(b_field / omega)
+    return TRACK_PT_PER_TESLA_MM * np.abs(b_field / omega)
 
 
 _warned_missing_cellid_encoding = set()
@@ -228,6 +237,7 @@ def hits_to_features(
     feats: List[str],
     cellid_encoding: Optional[str] = None,
     require_cellid_encoding: bool = True,
+    is_tracker: bool = False,
 ) -> awkward.Record:
     available_fields = hit_data.fields
     feat_arr = {}
@@ -259,7 +269,8 @@ def hits_to_features(
         feat_arr[sdcoll][:] = 0
     elif coll.lower().startswith("hcal"):
         feat_arr[sdcoll][:] = 1
-    elif "Tracker" in coll or "VXD" in coll or "Tracker" in coll or "VXD" in coll or coll.startswith("ITracker") or coll.startswith("OTracker"):
+    elif is_tracker or "Tracker" in coll or "VXD" in coll or coll == "SETSpacePoints":
+        # is_tracker for the collections the names miss, such as MAIA's ITBarrelHits/OTBarrelHits
         feat_arr[sdcoll][:] = 3
     else:
         feat_arr[sdcoll][:] = 2
@@ -275,6 +286,9 @@ def hits_to_features(
     # guessing an encoding. Collections without a side field (for example
     # LumiCal) use the neutral value zero.
     cellids = np.asarray(feat_arr["cellID"], dtype=np.uint64)
+    # Older Marlin conversions can persist an empty string for absent metadata.
+    if not require_cellid_encoding and cellid_encoding is not None and not cellid_encoding.strip():
+        cellid_encoding = None
     cellid_fields = parse_cellid_encoding(cellid_encoding) if cellid_encoding is not None else {}
     if np.any(feat_arr[sdcoll] == 3) and not {"system", "side", "layer"}.issubset(cellid_fields):
         if require_cellid_encoding:
@@ -318,7 +332,18 @@ def get_hit_matrix_and_genadj(
     mcp_id: int,
     cellid_encodings: Optional[Dict[str, str]] = None,
     require_cellid_encoding: bool = True,
+    tracker_relations: Optional[Dict[str, Tuple[str, str]]] = None,
+    sim_info: Optional[Dict[str, Any]] = None,
 ) -> Tuple[awkward.Record, SparseMatrixCOO, Dict[Tuple[int, int], int]]:
+    """Hit features and direct MC-particle-to-hit links.
+
+    If ``sim_info`` is a dict, it is filled with per-hit SimTrackerHit truth for the
+    full dataset view: ``momentum`` [n_hit, 3] (GeV, zero for calorimeter hits or
+    when the momentum branches were not loaded) and ``unsaved_secondary`` [n_hit]
+    (SimTrackerHit quality bit 30, produced by an MC particle that was not stored).
+    """
+    # tracker hit collection -> (reco -> sim hit relation, SimTrackerHit collection)
+    relations = KEY4HEP_TRACKER_HITS if tracker_relations is None else tracker_relations
     feats = [
         "type",
         "cellID",
@@ -338,11 +363,17 @@ def get_hit_matrix_and_genadj(
     genparticle_to_hit_matrix_coo0 = []
     genparticle_to_hit_matrix_coo1 = []
     genparticle_to_hit_matrix_w = []
+    sim_momentum = []
+    sim_unsaved = []
 
     for col in sorted(hit_data.keys()):
         icol = collectionIDs[col]
         encoding = cellid_encodings.get(col) if cellid_encodings is not None else None
-        hit_features = hits_to_features(hit_data[col], iev, col, feats, encoding, require_cellid_encoding)
+        if encoding is None and cellid_encodings is not None and col in relations:
+            # digitised tracker hits keep the cellID of their sim hits; MAIA stores the encoding
+            # for the sim collections only
+            encoding = cellid_encodings.get(relations[col][1])
+        hit_features = hits_to_features(hit_data[col], iev, col, feats, encoding, require_cellid_encoding, col in relations)
         n_hits = len(hit_features["energy"])
         # keep the source collection of every hit, so later steps can select a detector system
         # by collection; subdetector alone cannot tell the muon system from LumiCal on CLIC.
@@ -350,9 +381,8 @@ def get_hit_matrix_and_genadj(
         hit_features = awkward.Record({**{k: hit_features[k] for k in hit_features.fields}, "collectionID": np.full(n_hits, icol, dtype=np.int64)})
         hit_feature_matrix.append(hit_features)
 
-        if col in tracker_hit_relations:
-            rel_name = tracker_hit_relations[col]
-            sim_name = tracker_hit_sim[col]
+        if col in relations:
+            rel_name, sim_name = relations[col]
 
             # Reco -> Sim mapping
             rel_from = tracker_links[f"_{rel_name}_from/_{rel_name}_from.index"][iev]
@@ -362,14 +392,29 @@ def get_hit_matrix_and_genadj(
             # Sim -> MCParticle mapping
             sim_mcp_idx = tracker_links[f"_{sim_name}_particle/_{sim_name}_particle.index"][iev]
             sim_mcp_cid = tracker_links[f"_{sim_name}_particle/_{sim_name}_particle.collectionID"][iev]
+            sim_fields = tracker_links.fields
+            momentum_keys = [f"{sim_name}/{sim_name}.momentum.{axis}" for axis in "xyz"]
+            sim_p = (
+                np.stack([np.asarray(tracker_links[key][iev], dtype=np.float32) for key in momentum_keys], axis=-1)
+                if all(key in sim_fields for key in momentum_keys)
+                else None
+            )
+            quality_key = f"{sim_name}/{sim_name}.quality"
+            sim_quality = np.asarray(tracker_links[quality_key][iev], dtype=np.int64) if quality_key in sim_fields else None
         else:
             reco_to_sim = None
 
         for ihit in range(n_hits):
             hit_idx_global_to_local[hit_idx_global] = (icol, ihit)
+            hit_momentum = (0.0, 0.0, 0.0)
+            hit_unsaved = False
 
             if reco_to_sim and ihit in reco_to_sim:
                 isim = reco_to_sim[ihit]
+                if sim_p is not None and isim < len(sim_p):
+                    hit_momentum = tuple(sim_p[isim])
+                if sim_quality is not None and isim < len(sim_quality):
+                    hit_unsaved = bool(sim_quality[isim] & (1 << 30))
                 if isim < len(sim_mcp_idx) and sim_mcp_cid[isim] == mcp_id:
                     mcp_idx = sim_mcp_idx[isim]
                     genparticle_to_hit_matrix_coo0.append(mcp_idx)
@@ -379,6 +424,8 @@ def get_hit_matrix_and_genadj(
                     # throughout this matrix, see the calorimeter branch below.
                     genparticle_to_hit_matrix_w.append(hit_features["energy"][ihit])
 
+            sim_momentum.append(hit_momentum)
+            sim_unsaved.append(hit_unsaved)
             hit_idx_global += 1
 
     hit_idx_local_to_global = {v: k for k, v in hit_idx_global_to_local.items()}
@@ -422,6 +469,10 @@ def get_hit_matrix_and_genadj(
             genparticle_to_hit_matrix_coo1.extend(link_hit_idx.tolist())
             genparticle_to_hit_matrix_w.extend((share * hit_energy[link_hit_idx]).tolist())
 
+    if sim_info is not None:
+        sim_info["momentum"] = np.asarray(sim_momentum, dtype=np.float32).reshape(-1, 3)
+        sim_info["unsaved_secondary"] = np.asarray(sim_unsaved, dtype=bool)
+
     return (
         hit_feature_matrix,
         (
@@ -433,13 +484,83 @@ def get_hit_matrix_and_genadj(
     )
 
 
+CALOHIT_LINK_FIELDS = (
+    "CalohitMCTruthLink.weight",
+    "_CalohitMCTruthLink_to/_CalohitMCTruthLink_to.collectionID",
+    "_CalohitMCTruthLink_to/_CalohitMCTruthLink_to.index",
+    "_CalohitMCTruthLink_from/_CalohitMCTruthLink_from.collectionID",
+    "_CalohitMCTruthLink_from/_CalohitMCTruthLink_from.index",
+)
+
+
+def append_relation_truth_links(calohit_links: awkward.Array, arrs: Any, relation: str, collectionIDs: Dict[str, int], mcp_id: int) -> awkward.Array:
+    """Add CalohitMCTruthLink-style hit -> MCParticle links for hits whose only route to truth is a
+    reco -> SimCalorimeterHit relation, following each sim hit to its CaloHitContributions.
+
+    Each MCParticle is linked with the energy it contributed to the sim hit. get_hit_matrix_and_genadj
+    turns the weights into per-hit shares, so a hit must not get links from both sources: the two
+    weight conventions differ.
+    """
+    names = {v: k for k, v in collectionIDs.items()}
+
+    def flat_ids(arr):
+        return {names[int(c)] for c in np.unique(awkward.to_numpy(awkward.flatten(arr)))}
+
+    rel_keys = [f"_{relation}_{end}/_{relation}_{end}.{field}" for end in ("from", "to") for field in ("collectionID", "index")]
+    rel = arrs.arrays(rel_keys)
+    sim_names = flat_ids(rel[rel_keys[2]])
+    sim = {
+        n: arrs.arrays(
+            [
+                f"{n}.contributions_begin",
+                f"{n}.contributions_end",
+                f"_{n}_contributions/_{n}_contributions.collectionID",
+                f"_{n}_contributions/_{n}_contributions.index",
+            ]
+        )
+        for n in sim_names
+    }
+    contrib_names = set().union(*(flat_ids(sim[n][f"_{n}_contributions/_{n}_contributions.collectionID"]) for n in sim_names))
+    contrib = {
+        n: arrs.arrays([f"{n}.energy", f"_{n}_particle/_{n}_particle.collectionID", f"_{n}_particle/_{n}_particle.index"]) for n in contrib_names
+    }
+
+    already_linked = flat_ids(calohit_links["_CalohitMCTruthLink_from/_CalohitMCTruthLink_from.collectionID"])
+    overlap = flat_ids(rel[rel_keys[0]]) & already_linked
+    if overlap:
+        raise ValueError(f"{relation} would add truth links to {sorted(overlap)}, which CalohitMCTruthLink already links")
+
+    links = {k: [] for k in CALOHIT_LINK_FIELDS}
+    counts = []
+    for iev in range(len(rel)):
+        ev_sim = {n: [awkward.to_numpy(sim[n][k][iev]) for k in sim[n].fields] for n in sim_names}
+        ev_contrib = {n: [awkward.to_numpy(contrib[n][k][iev]) for k in contrib[n].fields] for n in contrib_names}
+        n_links = 0
+        for hit_cid, hit_idx, sim_cid, sim_idx in zip(*(awkward.to_numpy(rel[k][iev]) for k in rel_keys)):
+            begin, end, contrib_cid, contrib_idx = ev_sim[names[int(sim_cid)]]
+            for k in range(begin[sim_idx], end[sim_idx]):
+                energy, particle_cid, particle_idx = ev_contrib[names[int(contrib_cid[k])]]
+                ic = contrib_idx[k]
+                if particle_cid[ic] != mcp_id:
+                    continue
+                for key, value in zip(CALOHIT_LINK_FIELDS, (energy[ic], particle_cid[ic], particle_idx[ic], hit_cid, hit_idx)):
+                    links[key].append(value)
+                n_links += 1
+        counts.append(n_links)
+
+    merged = {}
+    for k in CALOHIT_LINK_FIELDS:
+        dtype = awkward.to_numpy(awkward.flatten(calohit_links[k])).dtype
+        merged[k] = awkward.concatenate([calohit_links[k], awkward.unflatten(np.asarray(links[k], dtype=dtype), counts)], axis=1)
+    return awkward.Array(merged)
+
+
 def hit_cluster_adj(
     prop_data: awkward.Record,
     hit_idx_local_to_global: Dict[Tuple[int, int], int],
     iev: int,
     collectionIDs_reverse: Dict[int, str],
 ) -> SparseMatrixCOO:
-
     coll_arr = prop_data["_PandoraClusters_hits/_PandoraClusters_hits.collectionID"][iev]
     idx_arr = prop_data["_PandoraClusters_hits/_PandoraClusters_hits.index"][iev]
     hits_begin = prop_data["PandoraClusters"]["PandoraClusters.hits_begin"][iev]
@@ -455,7 +576,6 @@ def hit_cluster_adj(
 
     # loop over all clusters
     for icluster in range(len(hits_begin)):
-
         # get the slice in the hit array corresponding to this cluster
         hbeg = hits_begin[icluster]
         hend = hits_end[icluster]
@@ -480,11 +600,12 @@ def hit_cluster_adj(
     )
 
 
-def gen_to_features(prop_data: awkward.Record, iev: int) -> GenFeatures:
+def gen_to_features(prop_data: awkward.Record, iev: int, mc_collection: Optional[str] = None) -> GenFeatures:
+    mc = mc_coll if mc_collection is None else mc_collection
 
-    gen_arr = prop_data[mc_coll][iev]
+    gen_arr = prop_data[mc][iev]
 
-    gen_arr = {k.replace(mc_coll + ".", ""): gen_arr[k] for k in gen_arr.fields}
+    gen_arr = {k.replace(mc + ".", ""): gen_arr[k] for k in gen_arr.fields}
 
     MCParticles_p4 = vector.awk(
         awkward.zip(
@@ -523,14 +644,15 @@ def gen_to_features(prop_data: awkward.Record, iev: int) -> GenFeatures:
         "jet_idx": np.zeros(len(gen_arr["PDG"]), dtype=np.int64),
         "daughters_begin": gen_arr["daughters_begin"],
         "daughters_end": gen_arr["daughters_end"],
-        "index": prop_data[f"_{mc_coll}_daughters/_{mc_coll}_daughters.index"][iev],
+        "index": prop_data[f"_{mc}_daughters/_{mc}_daughters.index"][iev],
     }
 
     return ret
 
 
-def genparticle_track_adj(sitrack_links: Any, iev: int) -> SparseMatrixCOO:
-
+def genparticle_track_adj(sitrack_links: Any, iev: int, track_position: Optional[np.ndarray] = None) -> SparseMatrixCOO:
+    """(genparticle, track, weight) of the track truth links. track_position maps the linked
+    collection's track indices to the tracks used (-1 for the others, whose links are dropped)."""
     trk_to_gen_trkidx = sitrack_links["_SiTracksMCTruthLink_from/_SiTracksMCTruthLink_from.index"][iev]
     trk_to_gen_genidx = sitrack_links["_SiTracksMCTruthLink_to/_SiTracksMCTruthLink_to.index"][iev]
     trk_to_gen_w = sitrack_links["SiTracksMCTruthLink.weight"][iev]
@@ -538,6 +660,12 @@ def genparticle_track_adj(sitrack_links: Any, iev: int) -> SparseMatrixCOO:
     genparticle_to_track_matrix_coo0 = awkward.to_numpy(trk_to_gen_genidx)
     genparticle_to_track_matrix_coo1 = awkward.to_numpy(trk_to_gen_trkidx)
     genparticle_to_track_matrix_w = awkward.to_numpy(trk_to_gen_w)
+    if track_position is not None:
+        genparticle_to_track_matrix_coo1 = track_position[genparticle_to_track_matrix_coo1]
+        used = genparticle_to_track_matrix_coo1 >= 0
+        genparticle_to_track_matrix_coo0 = genparticle_to_track_matrix_coo0[used]
+        genparticle_to_track_matrix_coo1 = genparticle_to_track_matrix_coo1[used]
+        genparticle_to_track_matrix_w = genparticle_to_track_matrix_w[used]
 
     return (
         genparticle_to_track_matrix_coo0,
@@ -552,6 +680,7 @@ def cluster_to_features(
     hit_to_cluster: SparseMatrixCOO,
     iev: int,
     muon_collection_ids: Tuple[int, ...] = (),
+    angles_from_position: bool = False,
 ) -> awkward.Record:
     cluster_arr = prop_data["PandoraClusters"][iev]
     feats = [
@@ -563,7 +692,10 @@ def cluster_to_features(
         "phi",
         "energy",
     ]
-    ret = {feat: cluster_arr[f"PandoraClusters.{feat}"] for feat in feats}
+    ret = {
+        feat: cluster_arr[f"PandoraClusters.{('iPhi' if feat == 'phi' and 'PandoraClusters.phi' not in cluster_arr.fields else feat)}"]
+        for feat in feats
+    }
 
     hit_idx = np.array(hit_to_cluster[0])
     cluster_idx = np.array(hit_to_cluster[1])
@@ -629,41 +761,71 @@ def cluster_to_features(
     ret["num_muon_hits"] = np.array(cl_num_muon_hits)
     ret["energy_muon"] = np.array(cl_energy_muon)
 
-    tt = awkward.to_numpy(np.tan(ret["iTheta"] / 2.0))
-    eta = awkward.to_numpy(-np.log(tt, where=tt > 0))
+    # iTheta/phi are the inertia axis of the hits (DDMarlinPandora ClusterShapes), a shower
+    # direction rather than where the cluster sits; iTheta stays a feature either way
+    if angles_from_position:
+        x, y, z = (awkward.to_numpy(ret[f"position.{axis}"]) for axis in "xyz")
+        theta = np.arctan2(np.hypot(x, y), z)
+        phi = np.arctan2(y, x)
+    else:
+        theta = awkward.to_numpy(ret["iTheta"])
+        phi = awkward.to_numpy(ret["phi"])
+
+    tt = np.tan(theta / 2.0)
+    eta = -np.log(tt, where=tt > 0)
     eta[tt <= 0] = 0.0
     ret["eta"] = eta
 
-    costheta = np.cos(ret["iTheta"])
+    costheta = np.cos(theta)
     ez = ret["energy"] * costheta
     ret["et"] = np.sqrt(ret["energy"] ** 2 - ez**2)
 
     # cluster is always type 2
     ret["elemtype"] = 2 * np.ones(n_cl, dtype=np.float32)
 
-    ret["sin_phi"] = np.sin(ret["phi"])
-    ret["cos_phi"] = np.cos(ret["phi"])
+    ret["sin_phi"] = np.sin(phi)
+    ret["cos_phi"] = np.cos(phi)
 
     return awkward.Record(ret)
 
 
-def track_to_features(prop_data: Any, iev: int, b_field: float) -> awkward.Record:
+def track_to_features(
+    prop_data: Any,
+    iev: int,
+    b_field: float,
+    track_coll: str = track_coll,
+    track_has_dqdx: bool = True,
+    *,
+    ecal_entry: bool = False,
+    selection: Optional[np.ndarray] = None,
+) -> awkward.Record:
+    """Features of the tracks in track_coll, or of the ones at the indices in selection."""
     track_arr = prop_data[track_coll][iev]
     # the following are needed since they are no longer defined under SiTracks_Refitted
-    track_arr_dQdx = prop_data[f"{track_coll}_dQdx"][iev]
     track_arr_trackStates = prop_data[f"_{track_coll}_trackStates"][iev]
 
     feats_from_track = ["type", "chi2", "ndf"]
     ret = {feat: track_arr[f"{track_coll}.{feat}"] for feat in feats_from_track}
 
-    ret["dEdx"] = track_arr_dQdx[f"{track_coll}_dQdx.dQdx.value"]
-    ret["dEdxError"] = track_arr_dQdx[f"{track_coll}_dQdx.dQdx.error"]
+    if track_has_dqdx:
+        track_arr_dQdx = prop_data[f"{track_coll}_dQdx"][iev]
+        ret["dEdx"] = track_arr_dQdx[f"{track_coll}_dQdx.dQdx.value"]
+        ret["dEdxError"] = track_arr_dQdx[f"{track_coll}_dQdx.dQdx.error"]
+    else:
+        # Upstream ILD explicitly drops RecDqdx collections from its EDM4hep
+        # output. Zero marks missing measurements, without a truth estimator.
+        # The MAIA v3.2 reconstruction has no dQdx either.
+        ret["dEdx"] = np.zeros(len(ret["type"]), dtype=np.float32)
+        ret["dEdxError"] = np.zeros(len(ret["type"]), dtype=np.float32)
 
     # build the radiusOfInnermostHit variable
     num_tracks = len(ret["dEdx"])
     innermost_radius = []
+    ip_indices = []
+    # (eta, phi) of the state AtCalorimeter seen from the origin; 0 for tracks without one, as on CMS
+    eta_ecal = np.zeros(num_tracks)
+    phi_ecal = np.zeros(num_tracks)
     for itrack in range(num_tracks):
-
         # select the track states corresponding to itrack
         # pick the state AtFirstHit
         # https://github.com/key4hep/EDM4hep/blob/fe5a54046a91a7e648d0b588960db7841aebc670/edm4hep.yaml#L220
@@ -674,19 +836,53 @@ def track_to_features(prop_data: Any, iev: int, b_field: float) -> awkward.Recor
         refY = track_arr_trackStates[f"_{track_coll}_trackStates.referencePoint.y"][ibegin:iend]
         location = track_arr_trackStates[f"_{track_coll}_trackStates.location"][ibegin:iend]
 
-        istate = np.argmax(location == 2)  # 2 refers to AtFirstHit
+        if track_coll == "MarlinTrkTracks":
+            ip = np.flatnonzero(location == 1)
+            first_hit = np.flatnonzero(location == 2)
+            if len(ip) != 1 or len(first_hit) != 1:
+                raise ValueError(f"ILD track {itrack} needs exactly one IP and AtFirstHit state")
+            if not np.isfinite(ret["chi2"][itrack]) or ret["chi2"][itrack] < 0 or ret["ndf"][itrack] <= 0:
+                raise ValueError(f"ILD track {itrack} has invalid fit quality")
+            ip_indices.append(int(ibegin + ip[0]))
+            istate = first_hit[0]
+        else:
+            istate = np.argmax(location == 2)  # 2 refers to AtFirstHit
 
         innermost_radius.append(math.sqrt(refX[istate] ** 2 + refY[istate] ** 2))
 
+        icalo = np.flatnonzero(awkward.to_numpy(location) == 4) if ecal_entry else []  # 4 refers to AtCalorimeter
+        if len(icalo) > 0:
+            istate_calo = ibegin + icalo[0]
+
+            def state(name):
+                return track_arr_trackStates[f"_{track_coll}_trackStates.{name}"][istate_calo]
+
+            # the helix point closest to the reference point, see the EDM4hep TrackState definition
+            phi, d0 = state("phi"), state("D0")
+            x = state("referencePoint.x") - d0 * math.sin(phi)
+            y = state("referencePoint.y") + d0 * math.cos(phi)
+            z = state("referencePoint.z") + state("Z0")
+            eta_ecal[itrack] = math.asinh(z / max(math.hypot(x, y), 1e-6))
+            phi_ecal[itrack] = math.atan2(y, x)
+
     ret["radiusOfInnermostHit"] = np.array(innermost_radius)
+    if ecal_entry:
+        ret["eta_ecal"] = eta_ecal
+        ret["phi_ecal"] = phi_ecal
 
     n_tr = len(ret["type"])
 
     # get the index of the first track state
     trackstate_idx = prop_data[track_coll][f"{track_coll}.trackStates_begin"][iev]
+    if track_coll == "MarlinTrkTracks":
+        trackstate_idx = np.asarray(ip_indices, dtype=np.int64)
     # get the properties of the track at the first track state (at the origin)
     for k in ["tanLambda", "D0", "phi", "omega", "Z0", "time"]:
         ret[k] = awkward.to_numpy(prop_data[f"_{track_coll}_trackStates"][f"_{track_coll}_trackStates.{k}"][iev][trackstate_idx])
+
+    if track_coll == "MarlinTrkTracks":
+        if any(not np.all(np.isfinite(ret[k])) for k in ("tanLambda", "D0", "phi", "omega", "Z0", "time")) or np.any(ret["omega"] == 0):
+            raise ValueError("ILD track has nonfinite or zero-curvature IP parameters")
 
     ret["pt"] = awkward.to_numpy(track_pt(ret["omega"], b_field))
     ret["px"] = awkward.to_numpy(np.cos(ret["phi"])) * ret["pt"]
@@ -706,20 +902,40 @@ def track_to_features(prop_data: Any, iev: int, b_field: float) -> awkward.Recor
     # track is always type 1
     ret["elemtype"] = 1 * np.ones(n_tr, dtype=np.float32)
 
+    if selection is not None:
+        ret = {k: awkward.to_numpy(v)[selection] for k, v in ret.items()}
     return awkward.Record(ret)
 
 
 # loop over status 1 particles and collect the links of all their descendants
 # since we want to process status 1 particles even if they don't leave hits directly, but only through their daughters
+def first_parents(daughters_begin: np.ndarray, daughters_end: np.ndarray, daughters_index: np.ndarray, n_gp: int) -> np.ndarray:
+    """Each particle's first parent in the daughters relation (-1 if none): the parent that a walk
+    over the particles in order meets first, as parent_of.setdefault(daughter, parent) would keep."""
+    # podio stores begin/end as uint32, which numpy promotes to float when mixed with signed indices
+    daughters_begin = np.asarray(daughters_begin, dtype=np.int64)
+    lengths = np.asarray(daughters_end, dtype=np.int64) - daughters_begin
+    owner = np.repeat(np.arange(n_gp), lengths)
+    flat = np.repeat(daughters_begin, lengths) + np.arange(lengths.sum()) - np.repeat(np.cumsum(lengths) - lengths, lengths)
+    daughters, first = np.unique(daughters_index[flat], return_index=True)
+    parent = np.full(n_gp, -1, dtype=np.int64)
+    inside = daughters < n_gp
+    parent[daughters[inside]] = owner[first[inside]]
+    return parent
+
+
 def add_daughters_to_status1(
     gen_features: GenFeatures,
     genparticle_to_hit: SparseMatrixCOO,
     genparticle_to_trk: SparseMatrixCOO,
 ) -> Tuple[SparseMatrixCOO, SparseMatrixCOO]:
     mask_status1 = gen_features["generatorStatus"] == 1
-    dau_beg = gen_features["daughters_begin"]
-    dau_end = gen_features["daughters_end"]
-    dau_ind = gen_features["index"]
+    # numpy, not awkward: the walk below slices these once per descendant, which with every shower
+    # particle in the record (MAIA v3.2) is millions of times per event
+    dau_beg = np.asarray(awkward.to_numpy(gen_features["daughters_begin"]))
+    dau_end = np.asarray(awkward.to_numpy(gen_features["daughters_end"]))
+    dau_ind = None if gen_features["index"] is None else np.asarray(awkward.to_numpy(gen_features["index"]))
+    pdg_abs = np.abs(np.asarray(awkward.to_numpy(gen_features["PDG"])))
 
     # Pre-index for faster lookup
     hit_map = {}
@@ -742,7 +958,7 @@ def add_daughters_to_status1(
     genparticle_to_trk_additional_w = []
 
     for idx_st1 in np.where(mask_status1)[0]:
-        pdg = abs(gen_features["PDG"][idx_st1])
+        pdg = pdg_abs[idx_st1]
         # in case the particle was a neutrino, don't go further
         if pdg not in [12, 14, 16]:
             stack = []
@@ -839,17 +1055,14 @@ def find_surrogate_ancestors_from_record(prop_data: awkward.Record, mc_coll: str
         st1 = (gs == 1) & (pdg != 12) & (pdg != 14) & (pdg != 16)
         propagated = (ss & PROPAGATED) != 0
 
-        parent_of: Dict[int, int] = {}
-        for ip in range(n_gp):
-            for d in di[db[ip] : de[ip]]:
-                parent_of.setdefault(int(d), ip)
+        parent = first_parents(db, de, di, n_gp)
 
         candidates = set()
         for idx in np.where(st1 & ~propagated)[0]:
             cur, depth, seen = int(idx), 0, set()
             while depth < max_depth:
-                nxt = parent_of.get(cur)
-                if nxt is None or nxt in seen:
+                nxt = int(parent[cur])
+                if nxt < 0 or nxt in seen:
                     break
                 cur, depth = nxt, depth + 1
                 seen.add(cur)
@@ -875,8 +1088,8 @@ def find_surrogate_ancestors_from_record(prop_data: awkward.Record, mc_coll: str
         for c in list(candidates):
             cur, depth = c, 0
             while depth < max_depth:
-                nxt = parent_of.get(cur)
-                if nxt is None:
+                nxt = int(parent[cur])
+                if nxt < 0:
                     break
                 cur, depth = nxt, depth + 1
                 candidates.discard(cur)
@@ -901,19 +1114,16 @@ def find_surrogate_ancestors(gen_features: GenFeatures, genparticle_to_hit: Spar
     taking both the parent and the depositing daughter would double count. Nested candidates are
     reduced to the deepest one for the same reason.
     """
-    dau_beg = gen_features["daughters_begin"]
-    dau_end = gen_features["daughters_end"]
-    dau_ind = gen_features["index"]
     mask_status1 = np.asarray(awkward.to_numpy(gen_features["generatorStatus"])) == 1
     surrogate = np.zeros(len(mask_status1), dtype=bool)
-    if dau_ind is None:
+    if gen_features["index"] is None:
         return surrogate
+    dau_beg = np.asarray(awkward.to_numpy(gen_features["daughters_begin"]))
+    dau_end = np.asarray(awkward.to_numpy(gen_features["daughters_end"]))
+    dau_ind = np.asarray(awkward.to_numpy(gen_features["index"]))
 
     n_gp = len(dau_beg)
-    parent_of: Dict[int, int] = {}
-    for ip in range(n_gp):
-        for d in dau_ind[dau_beg[ip] : dau_end[ip]]:
-            parent_of.setdefault(int(d), ip)
+    parent = first_parents(dau_beg, dau_end, dau_ind, n_gp)
 
     has_hits = set(int(gp) for gp in genparticle_to_hit[0])
 
@@ -925,8 +1135,8 @@ def find_surrogate_ancestors(gen_features: GenFeatures, genparticle_to_hit: Spar
             continue
         cur, depth, seen = idx_st1, 0, set()
         while depth < max_depth:
-            nxt = parent_of.get(cur)
-            if nxt is None or nxt in seen:
+            nxt = int(parent[cur])
+            if nxt < 0 or nxt in seen:
                 break
             cur, depth = nxt, depth + 1
             seen.add(cur)
@@ -957,8 +1167,8 @@ def find_surrogate_ancestors(gen_features: GenFeatures, genparticle_to_hit: Spar
     for c in list(candidates):
         cur, depth = c, 0
         while depth < max_depth:
-            nxt = parent_of.get(cur)
-            if nxt is None:
+            nxt = int(parent[cur])
+            if nxt < 0:
                 break
             cur, depth = nxt, depth + 1
             candidates.discard(cur)
@@ -966,6 +1176,19 @@ def find_surrogate_ancestors(gen_features: GenFeatures, genparticle_to_hit: Spar
     for c in candidates:
         surrogate[c] = True
     return surrogate
+
+
+def track_selection(prop_data: Any, iev: int, track_collection: str, track_subset: str = "") -> Tuple[np.ndarray, np.ndarray]:
+    """Indices into track_collection of the tracks to use (the subset's, or all), and the position of
+    each track_collection track among them (-1 if unused)."""
+    n_tracks = len(prop_data[track_collection][iev][f"{track_collection}.type"])
+    if track_subset:
+        selection = awkward.to_numpy(prop_data[f"{track_subset}_objIdx"][iev][f"{track_subset}_objIdx.index"]).astype(np.int64)
+    else:
+        selection = np.arange(n_tracks)
+    position = np.full(n_tracks, -1, dtype=np.int64)
+    position[selection] = np.arange(len(selection))
+    return selection, position
 
 
 def get_genparticles_and_adjacencies(
@@ -982,18 +1205,49 @@ def get_genparticles_and_adjacencies(
     cellid_encodings: Optional[Dict[str, str]] = None,
     require_cellid_encoding: bool = True,
     muon_collection_ids: Tuple[int, ...] = (),
+    track_collection: str = track_coll,
+    tracker_relations=None,
+    track_has_dqdx: bool = True,
+    direct_track_truth: bool = False,
+    *,
+    track_ecal_entry: bool = False,
+    cluster_angles_from_position: bool = False,
+    mc_collection: Optional[str] = None,
+    track_subset: str = "",
 ) -> EventData:
-    gen_features = gen_to_features(prop_data, iev)
+    gen_features = gen_to_features(prop_data, iev, mc_collection)
+    sim_info: Dict[str, Any] = {}
     hit_features, genparticle_to_hit, hit_idx_local_to_global = get_hit_matrix_and_genadj(
-        hit_data, calohit_links, tracker_links, iev, collectionIDs, mcp_id, cellid_encodings, require_cellid_encoding
+        hit_data,
+        calohit_links,
+        tracker_links,
+        iev,
+        collectionIDs,
+        mcp_id,
+        cellid_encodings,
+        require_cellid_encoding,
+        tracker_relations,
+        sim_info,
     )
     hit_to_cluster = hit_cluster_adj(prop_data, hit_idx_local_to_global, iev, collectionIDs_reverse)
-    cluster_features = cluster_to_features(prop_data, hit_features, hit_to_cluster, iev, muon_collection_ids)
-    track_features = track_to_features(prop_data, iev, b_field)
-    genparticle_to_trk = genparticle_track_adj(sitrack_links, iev)
+    cluster_features = cluster_to_features(prop_data, hit_features, hit_to_cluster, iev, muon_collection_ids, cluster_angles_from_position)
+    # with a subset, the track inputs are its tracks, and the truth links are renumbered to them
+    selection, position = track_selection(prop_data, iev, track_collection, track_subset) if track_subset else (None, None)
+    track_features = track_to_features(prop_data, iev, b_field, track_collection, track_has_dqdx, ecal_entry=track_ecal_entry, selection=selection)
+    genparticle_to_trk = genparticle_track_adj(sitrack_links, iev, position)
+    if direct_track_truth:
+        genparticle_to_trk = ild_track_truth(prop_data, tracker_links, iev, collectionIDs, tracker_relations, gen_features)
+
+    # The full dataset view needs the producing particle of every element, so keep the
+    # direct links before descendants are folded into their status-1 ancestor.
+    direct_genparticle_to_hit = tuple(np.asarray(x).copy() for x in genparticle_to_hit)
+    direct_genparticle_to_trk = tuple(np.asarray(x).copy() for x in genparticle_to_trk)
 
     # collect hits of st=1 direct daughters to the st=1 particles
-    genparticle_to_hit, genparticle_to_trk = add_daughters_to_status1(gen_features, genparticle_to_hit, genparticle_to_trk)
+    propagated_hit, propagated_track = add_daughters_to_status1(gen_features, genparticle_to_hit, genparticle_to_trk)
+    genparticle_to_hit = propagated_hit
+    if not direct_track_truth:
+        genparticle_to_trk = propagated_track
 
     # long-lived parents that decayed outside the detector and stand in for st=1 daughters the
     # simulation never propagated (see find_surrogate_ancestors)
@@ -1110,14 +1364,26 @@ def get_genparticles_and_adjacencies(
             print("st1 particles", gen_features["PDG"][idx], gen_features["pt"][idx])
         raise ValueError(f"Event {iev} does not have even one 'visible' particle.")
 
-    if len(np.array(mask_visible)) == 1:
-        # event has only one particle (then index will be empty because no daughters)
-        gen_features_record = {feat: (gen_features[feat][mask_visible] if feat != "index" else None) for feat in gen_features.keys()}  # type: ignore
-    else:
-        gen_features_record = {feat: gen_features[feat][mask_visible] for feat in gen_features.keys()}  # type: ignore
+    # The daughter index is a flattened relation table, not a per-particle feature.
+    # Its length can differ from the number of MC particles, so it cannot be sliced
+    # with the visibility mask. It is only needed above to traverse the decay tree.
+    gen_features_record = {feat: values[mask_visible] for feat, values in gen_features.items() if feat != "index"}  # type: ignore
 
     genparticle_to_hit = filter_adj(genparticle_to_hit, genpart_idx_all_to_filtered)
     genparticle_to_trk = filter_adj(genparticle_to_trk, genpart_idx_all_to_filtered)
+
+    truth = full_truth_links(
+        prop_data,
+        iev,
+        gen_features,
+        idx_all_masked,
+        direct_genparticle_to_hit,
+        direct_genparticle_to_trk,
+        hit_to_cluster,
+        hit_features,
+        sim_info,
+        mc_collection=mc_collection,
+    )
 
     return EventData(
         awkward.Record(gen_features_record),
@@ -1128,6 +1394,63 @@ def get_genparticles_and_adjacencies(
         genparticle_to_trk,
         hit_to_cluster,
         ([], []),
+        truth,
+    )
+
+
+def full_truth_links(
+    prop_data: awkward.Record,
+    iev: int,
+    gen_features: GenFeatures,
+    target_indices: np.ndarray,
+    mc_to_hit: SparseMatrixCOO,
+    mc_to_track: SparseMatrixCOO,
+    hit_to_cluster: SparseMatrixCOO,
+    hit_features: awkward.Record,
+    sim_info: Dict[str, Any],
+    *,
+    mc_collection: Optional[str] = None,
+) -> TruthLinks:
+    """Collect the unfiltered MC table and direct links used by the full dataset labels."""
+    mc = mc_coll if mc_collection is None else mc_collection
+    gen_arr = prop_data[mc][iev]
+    fields = set(gen_arr.fields)
+
+    def mc_field(name: str) -> np.ndarray:
+        key = f"{mc}.{name}"
+        if key not in fields:
+            return np.zeros(len(gen_features["PDG"]), dtype=np.float64)
+        return np.asarray(awkward.to_numpy(gen_arr[key]), dtype=np.float64)
+
+    n_mc = len(gen_features["PDG"])
+    momentum = np.stack([mc_field(f"momentum.{axis}") for axis in "xyz"], axis=-1)
+    mass = mc_field("mass")
+    mc_table = {
+        "PDG": np.asarray(awkward.to_numpy(gen_features["PDG"]), dtype=np.float64),
+        "charge": np.asarray(awkward.to_numpy(gen_features["charge"]), dtype=np.float64),
+        "simulatorStatus": np.asarray(awkward.to_numpy(gen_features["simulatorStatus"]), dtype=np.int64),
+        "px": momentum[:, 0],
+        "py": momentum[:, 1],
+        "pz": momentum[:, 2],
+        "energy": np.sqrt(np.square(momentum).sum(axis=-1) + np.square(mass)),
+        "vertex_x": mc_field("vertex.x"),
+        "vertex_y": mc_field("vertex.y"),
+        "vertex_z": mc_field("vertex.z"),
+    }
+    parent = parents_from_daughters(n_mc, gen_features["daughters_begin"], gen_features["daughters_end"], gen_features["index"])
+    n_hit = len(hit_features["type"])
+    positions = np.stack([np.asarray(awkward.to_numpy(hit_features[f"position.{axis}"]), dtype=np.float64) for axis in "xyz"], axis=-1)
+    return TruthLinks(
+        mc=mc_table,
+        parent=parent,
+        targets=np.asarray(target_indices, dtype=np.int64),
+        mc_to_hit=mc_to_hit,
+        mc_to_track=mc_to_track,
+        hit_to_cluster=hit_to_cluster,
+        tracker_momentum=sim_info.get("momentum", np.zeros((n_hit, 3), dtype=np.float32)),
+        tracker_unsaved_secondary=sim_info.get("unsaved_secondary", np.zeros(n_hit, dtype=bool)),
+        is_tracker_hit=np.asarray(awkward.to_numpy(hit_features["subdetector"])) == 3,
+        hit_positions=positions,
     )
 
 
@@ -1152,7 +1475,6 @@ def get_recoptcl_to_obj(
         trks_begin = reco_arr["tracks_begin"][irp]
         trks_end = reco_arr["tracks_end"][irp]
         for itrk in range(trks_begin, trks_end):
-
             # get the index of the track in the track collection
             itrk_real = idx_rp_to_track[itrk]
             assert itrk_real not in track_to_rp
@@ -1161,12 +1483,10 @@ def get_recoptcl_to_obj(
 
         # only look for clusters if tracks were not found
         if not assigned:
-
             # find and loop over clusters associated to the reco particle
             cls_begin = reco_arr["clusters_begin"][irp]
             cls_end = reco_arr["clusters_end"][irp]
             for icls in range(cls_begin, cls_end):
-
                 # get the index of the cluster in the cluster collection
                 icls_real = idx_rp_to_cluster[icls]
                 assert icls_real not in cluster_to_rp
@@ -1175,7 +1495,6 @@ def get_recoptcl_to_obj(
 
 
 def get_reco_properties(prop_data: Any, iev: int) -> awkward.Record:
-
     reco_arr = prop_data["PandoraPFOs"][iev]
     reco_arr = {k.replace("PandoraPFOs.", ""): reco_arr[k] for k in reco_arr.fields}
 
@@ -1232,29 +1551,85 @@ def compute_jets(particles_p4: Any, min_pt: float = jet_ptcut, with_indices: boo
     return ret
 
 
-def idea_track_to_features(prop_data: Any, iev: int, b_field: float) -> awkward.Record:
-    """Read the truth-seeded EDM4hep tracks produced by the IDEA example."""
-    coll = "TracksFromGenParticles"
+def perigee_at_origin(
+    ref_x: np.ndarray, ref_y: np.ndarray, ref_z: np.ndarray, phi: np.ndarray, omega: np.ndarray, tan_lambda: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Convert a track described at some point on its helix into the standard perigee parameters (D0, phi0, Z0).
+
+    Inputs: a point on the helix (ref_x, ref_y, ref_z) [mm], the direction phi at that point, the signed
+    curvature omega [1/mm] and tan_lambda = pz / pt.
+
+    Outputs (EDM4hep/LCIO convention, reference point at the origin): the perigee lies at
+    (-D0 sin phi0, D0 cos phi0, Z0), phi0 is the direction there, and the direction turns by -omega per unit
+    transverse arc length. Z0 is taken on the helix turn nearest the given point.
+    """
+    ref_x, ref_y, ref_z, phi, omega, tan_lambda = (np.asarray(a, dtype=np.float64) for a in (ref_x, ref_y, ref_z, phi, omega, tan_lambda))
+    curved = np.abs(omega) > 1e-12
+    safe_omega = np.where(curved, omega, 1.0)
+    # circle centre, and the point on the circle closest to the origin
+    centre_x, centre_y = ref_x + np.sin(phi) / safe_omega, ref_y - np.cos(phi) / safe_omega
+    centre_r = np.hypot(centre_x, centre_y)
+    scale = 1 - (1 / np.abs(safe_omega)) / np.where(centre_r > 0, centre_r, 1.0)
+    perigee_x, perigee_y = centre_x * scale, centre_y * scale
+    phi0 = np.arctan2(safe_omega * (centre_x - perigee_x), -safe_omega * (centre_y - perigee_y))
+    arc = ((phi0 - phi + np.pi) % (2 * np.pi) - np.pi) / safe_omega  # transverse arc from the perigee to the point
+    # straight track (or a circle centred on the beam axis, where every point is a perigee): keep the direction
+    along = ref_x * np.cos(phi) + ref_y * np.sin(phi)
+    straight = ~curved | (centre_r == 0)
+    phi0 = np.where(straight, phi, phi0)
+    arc = np.where(~curved, along, np.where(centre_r == 0, 0.0, arc))
+    perigee_x = np.where(straight, ref_x - np.where(curved, 0.0, along) * np.cos(phi), perigee_x)
+    perigee_y = np.where(straight, ref_y - np.where(curved, 0.0, along) * np.sin(phi), perigee_y)
+    d0 = -perigee_x * np.sin(phi0) + perigee_y * np.cos(phi0)
+    return d0, phi0, ref_z - arc * tan_lambda
+
+
+def idea_track_to_features(prop_data: Any, iev: int, b_field: float, coll: str = TRACK_COLLECTION, selection=None) -> awkward.Record:
+    """Read fitted IP parameters, or origin-referenced legacy proxy parameters."""
     states_coll = f"_{coll}_trackStates"
     tracks = prop_data[coll][iev]
     states = prop_data[states_coll][iev]
-    n_tracks = len(tracks[f"{coll}.type"])
-    state_idx = awkward.to_numpy(tracks[f"{coll}.trackStates_begin"])
+    if selection is None:
+        if coll == TRACK_COLLECTION:
+            selection = fitted_track_selection(prop_data, iev, b_field)
+        else:
+            selection = (np.arange(len(tracks[f"{coll}.type"])), awkward.to_numpy(tracks[f"{coll}.trackStates_begin"]))
+    track_idx, state_idx = selection
+    n_tracks = len(track_idx)
 
-    ret = {name: awkward.to_numpy(tracks[f"{coll}.{name}"]) for name in ["type", "chi2", "ndf"]}
+    ret = {name: awkward.to_numpy(tracks[f"{coll}.{name}"])[track_idx] for name in ["type", "chi2", "ndf"]}
     for name in ["tanLambda", "D0", "phi", "omega", "Z0", "time"]:
-        ret[name] = awkward.to_numpy(states[f"{states_coll}.{name}"])[state_idx]
+        ret[name] = np.asarray(awkward.to_numpy(states[f"{states_coll}.{name}"])[state_idx], dtype=np.float64)
 
     refx = awkward.to_numpy(states[f"{states_coll}.referencePoint.x"])[state_idx]
     refy = awkward.to_numpy(states[f"{states_coll}.referencePoint.y"])[state_idx]
     ret["radiusOfInnermostHit"] = np.hypot(refx, refy)
-    # TracksFromGenParticles has no particle-identification estimator. Keep the
-    # established feature layout and use explicit missing-value placeholders.
+    if coll != TRACK_COLLECTION:
+        # Proxy AtIP phi is at production; fitted AtIP parameters already describe the perigee.
+        state_end = awkward.to_numpy(tracks[f"{coll}.trackStates_end"])[track_idx]
+        refx, refy, refz = (awkward.to_numpy(states[f"{states_coll}.referencePoint.{c}"]) for c in "xyz")
+        inputs = (refx[state_idx], refy[state_idx], refz[state_idx], ret["phi"], ret["omega"], ret["tanLambda"])
+        # tracks with a non-finite input (e.g. omega = inf for a zero-pt particle) keep their stored values
+        finite = np.logical_and.reduce([np.isfinite(a) for a in inputs])
+        d0, phi0, z0 = perigee_at_origin(*(a[finite] for a in inputs))
+        for name, value in (("D0", d0), ("phi", phi0), ("Z0", z0)):
+            ret[name] = ret[name].astype(np.float32)
+            ret[name][finite] = value
+
+        # AtFirstHit (location 2); a track without one keeps its AtIP reference point (production vertex)
+        location = awkward.to_numpy(states[f"{states_coll}.location"])
+        first_hit = state_idx.copy()
+        for itrack, (begin, end) in enumerate(zip(state_idx, state_end)):
+            at_first_hit = np.flatnonzero(location[begin:end] == 2)
+            if len(at_first_hit):
+                first_hit[itrack] = begin + at_first_hit[0]
+        ret["radiusOfInnermostHit"] = np.hypot(refx[first_hit], refy[first_hit])
+    # Neither collection provides a measured PID estimator in this chain.
     ret["dEdx"] = np.zeros(n_tracks, dtype=np.float32)
     ret["dEdxError"] = np.zeros(n_tracks, dtype=np.float32)
 
     ret["pt"] = track_pt(ret["omega"], b_field)
-    ret["p"] = ret["pt"] * np.sqrt(1.0 + ret["tanLambda"] ** 2)
+    ret["p"] = ret["pt"] * np.hypot(1.0, ret["tanLambda"])
     ret["eta"] = np.arcsinh(ret["tanLambda"])
     ret["sin_phi"] = np.sin(ret["phi"])
     ret["cos_phi"] = np.cos(ret["phi"])
@@ -1386,8 +1761,17 @@ def _idea_relation(prop_data: Any, name: str, iev: int) -> SparseMatrixCOO:
     return gp.astype(np.int32), obj.astype(np.int32), weight.astype(np.float32)
 
 
-def process_one_file_idea(fn: str, ofn: str, first_event: int = 0, num_events: int = -1) -> None:
-    """Initial IDEA track/cluster post-processing without hits or PFOs."""
+def process_one_file_idea(fn: str, ofn: str, first_event: int = 0, num_events: int = -1, track_source: str = "fitted") -> None:
+    """Convert IDEA events to the track/cluster view and the general (full) view.
+
+    Tracks are the fitted tracks; the legacy truth-seeded proxies require an explicit option.
+    """
+    from mlpf.data.key4hep.idea_full import build_idea_full, required_branches, tracker_digis
+
+    if track_source not in {"fitted", "truth_seeded"}:
+        raise ValueError(f"Unknown IDEA track source: {track_source}")
+    fitted = track_source == "fitted"
+    track_collection = TRACK_COLLECTION if fitted else "TracksFromGenParticles"
     started = time.monotonic()
     print(f"idea_postprocessing: opening input={fn}", flush=True)
     # The default multithreaded local-file source can spend minutes waiting in
@@ -1400,12 +1784,18 @@ def process_one_file_idea(fn: str, ofn: str, first_event: int = 0, num_events: i
     prefix = "events___CollectionTypeInfo/events___CollectionTypeInfo."
     names = metadata[prefix + "name"].array()[0]
     ids = metadata[prefix + "collectionID"].array()[0]
-    cell_collection_id = dict(zip(names, ids))["TopoClusterAllCells"]
+    collection_ids = dict(zip(names, ids))
+    cell_collection_id = collection_ids["TopoClusterAllCells"]
+    if track_collection not in collection_ids:
+        raise ValueError(
+            f"IDEA input has no {track_collection}. Regenerate reconstruction with GGTF/GenFit, or explicitly use --idea-track-source truth_seeded for legacy files."
+        )
+    digis = tracker_digis(collection_ids)
     stop = tree.num_entries if num_events == -1 else min(tree.num_entries, first_event + num_events)
     if first_event < 0 or first_event >= tree.num_entries or stop <= first_event:
         raise ValueError(f"Invalid IDEA event range [{first_event}, {stop}) for input with {tree.num_entries} events")
     print(
-        f"idea_postprocessing: selected events [{first_event}, {stop}) " f"({stop - first_event}/{tree.num_entries})",
+        f"idea_postprocessing: selected events [{first_event}, {stop}) ({stop - first_event}/{tree.num_entries})",
         flush=True,
     )
     branches = [
@@ -1421,22 +1811,33 @@ def process_one_file_idea(fn: str, ofn: str, first_event: int = 0, num_events: i
         f"{mc_coll}.daughters_begin",
         f"{mc_coll}.daughters_end",
         f"_{mc_coll}_daughters/_{mc_coll}_daughters.index",
-        "TracksFromGenParticles",
-        "_TracksFromGenParticles_trackStates",
         "TopoClusterAll",
         "TopoClusterAllCells",
         "_TopoClusterAll_hits/_TopoClusterAll_hits.index",
         "_TopoClusterAll_hits/_TopoClusterAll_hits.collectionID",
         "_TopoClusterAll_shapeParameters",
-        "TracksFromGenParticlesAssociation.weight",
-        "_TracksFromGenParticlesAssociation_from/_TracksFromGenParticlesAssociation_from.index",
-        "_TracksFromGenParticlesAssociation_to/_TracksFromGenParticlesAssociation_to.index",
         "ClusterMCParticleLinks.weight",
         "_ClusterMCParticleLinks_from/_ClusterMCParticleLinks_from.index",
         "_ClusterMCParticleLinks_to/_ClusterMCParticleLinks_to.index",
     ]
+    branches += [track_collection, f"_{track_collection}_trackStates"]
+    if fitted:
+        branches += [f"_{track_collection}_trackerHits/_{track_collection}_trackerHits.{field}" for field in ["index", "collectionID"]]
+        for links, simulation in TRACK_HIT_LINKS.items():
+            branches.append(links + ".weight")
+            branches += [f"_{links}_{direction}/_{links}_{direction}.{field}" for direction in ["from", "to"] for field in ["index", "collectionID"]]
+            branches += [f"_{simulation}_particle/_{simulation}_particle.{field}" for field in ["index", "collectionID"]]
+        branches += [f"{collection}.position.{axis}" for collection in TRACK_HIT_COLLECTIONS for axis in "xyz"]
+    else:
+        branches += [
+            "TracksFromGenParticlesAssociation.weight",
+            "_TracksFromGenParticlesAssociation_from/_TracksFromGenParticlesAssociation_from.index",
+            "_TracksFromGenParticlesAssociation_to/_TracksFromGenParticlesAssociation_to.index",
+        ]
+    # Hit inputs and direct truth links of the general view; some are shared with the fitted-track truth.
+    branches = list(dict.fromkeys(branches + required_branches(digis)))
     load_started = time.monotonic()
-    print(f"idea_postprocessing: loading {len(branches)} ROOT branch groups", flush=True)
+    print(f"idea_postprocessing: source={track_collection}; loading {len(branches)} ROOT branch groups", flush=True)
     # Apply the event selection while uproot reads the ROOT file. Previously
     # --first-event/--num-events only limited the later Python loop, so even a
     # one-event diagnostic unnecessarily materialized the complete file.
@@ -1446,8 +1847,6 @@ def process_one_file_idea(fn: str, ofn: str, first_event: int = 0, num_events: i
         flush=True,
     )
     b_field = EDM4HEP.DETECTORS["idea"].b_field
-    empty_x_hit = np.empty((0, len(hit_feature_order)), dtype=np.float32)
-    empty_y_hit = np.empty((0, len(particle_feature_order)), dtype=np.float32)
     ret = []
 
     # Truth reference uses the same propagated-particle definition as the
@@ -1481,25 +1880,44 @@ def process_one_file_idea(fn: str, ofn: str, first_event: int = 0, num_events: i
         event_started = time.monotonic()
         print(f"idea_postprocessing: event {iev} started", flush=True)
         gen = gen_to_features(prop_data, local_iev)
-        tracks = idea_track_to_features(prop_data, local_iev, b_field)
+        if fitted:
+            selection = fitted_track_selection(prop_data, local_iev, b_field)
+            tracks = idea_track_to_features(prop_data, local_iev, b_field, selection=selection)
+            gp_to_track, radii, hit_counts = fitted_track_truth(prop_data, local_iev, collection_ids, selection[0])
+            tracks = awkward.Record({name: radii if name == "radiusOfInnermostHit" else tracks[name] for name in tracks.fields})
+            preferred_tracks = preferred_track_representatives(gp_to_track, tracks, hit_counts)
+            raw_track_count = len(prop_data[track_collection][local_iev][f"{track_collection}.type"])
+        else:
+            tracks = idea_track_to_features(prop_data, local_iev, b_field, coll=track_collection)
+            gp_to_track = _idea_relation(prop_data, "TracksFromGenParticlesAssociation", local_iev)
+            raw_track_count = len(tracks["type"])
+            preferred_tracks = None
         clusters = idea_cluster_to_features(prop_data, local_iev, cell_collection_id)
-        gp_to_track = _idea_relation(prop_data, "TracksFromGenParticlesAssociation", local_iev)
         gp_to_cluster = _idea_relation(prop_data, "ClusterMCParticleLinks", local_iev)
-        # Propagate reconstructed-object links from generator descendants to
-        # their status-1 ancestor, matching the existing target convention.
-        #
-        # FIXME(IDEA target semantics): this is physically appropriate for
-        # calorimeter shower fragments, but not for choosing a representative
-        # track.  A charged secondary from an interaction or decay can have a
-        # different charge and unrelated momentum, yet the argmax/first-object
-        # logic below can label it with the ancestor's charge and four-momentum.
-        # Keep descendant tracks as supporting elements owned by the ancestor
-        # (shared particle_number), but select particle representatives only
-        # from direct status-1 track links, falling back to a cluster or object
-        # query when no direct track exists.  This requires separate ownership
-        # and representative relations plus a loss that uses supporting-element
-        # membership instead of treating every non-representative as noise.
-        gp_to_cluster, gp_to_track = add_daughters_to_status1(gen, gp_to_cluster, gp_to_track)
+        # General view from the direct (not ancestor-propagated) links.
+        full_view = build_idea_full(
+            prop_data,
+            local_iev,
+            collection_ids,
+            gen,
+            len(tracks["type"]),
+            len(clusters["elemtype"]),
+            gp_to_track,
+            gp_to_cluster,
+            awkward.to_numpy(clusters["energy"]),
+            float(awkward.sum(truth_p4[local_iev].energy)),
+            jetdef,
+            jet_ptcut,
+            digis,
+        )
+        # Shower descendants can belong to a primary calorimeter target. A fitted
+        # secondary track must not acquire an ancestor's charge or four-momentum.
+        if fitted:
+            empty_relation = (np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64), np.empty(0))
+            gp_to_cluster, _ = add_daughters_to_status1(gen, gp_to_cluster, empty_relation)
+        else:
+            # Preserve historical proxy target semantics only in explicit legacy mode.
+            gp_to_cluster, gp_to_track = add_daughters_to_status1(gen, gp_to_cluster, gp_to_track)
 
         n_gp, n_track, n_cluster = (
             len(gen["PDG"]),
@@ -1570,7 +1988,7 @@ def process_one_file_idea(fn: str, ofn: str, first_event: int = 0, num_events: i
             new_gp = old_to_new[int(old_gp)]
             pn = gen_matrix[new_gp, particle_feature_order.index("particle_number")]
             ytrack[it, particle_feature_order.index("particle_number")] = pn
-            if old_gp not in used:
+            if old_gp not in used and (preferred_tracks is None or preferred_tracks.get(int(old_gp)) == it):
                 ytrack[it] = gen_matrix[new_gp]
                 ytrack[it, 0] = map_neutral_to_charged(map_pdgid_to_candid(ytrack[it, 0], ytrack[it, 1]))
                 used.add(int(old_gp))
@@ -1619,14 +2037,21 @@ def process_one_file_idea(fn: str, ofn: str, first_event: int = 0, num_events: i
             sanitize(arr)
         ret.append(
             {
+                **full_view,
                 "X_track": xtrack,
                 "X_cluster": xcluster,
-                "X_hit_tracker": empty_x_hit,
-                "X_hit_calo": empty_x_hit,
+                "metadata_track_source": TRACK_SOURCE if fitted else PROXY_TRACK_SOURCE,
+                "metadata_track_collection": track_collection,
+                "metadata_track_quality_policy": TRACK_QUALITY_POLICY if fitted else "legacy_proxy",
+                "metadata_track_truth_policy": TRACK_TRUTH_POLICY if fitted else "legacy_proxy",
+                "metadata_track_truth_min_purity": TRACK_TRUTH_MIN_PURITY if fitted else 0.0,
+                "metadata_tracks_raw": raw_track_count,
+                "metadata_tracks_rejected_quality": raw_track_count - n_track,
+                "metadata_tracks_truth_matched": len(gp_to_track[0]),
+                "metadata_candidate_source": "target_oracle",
+                "metadata_suitable_for_physics": False,
                 "ytarget_track": ytrack,
                 "ytarget_cluster": ycluster,
-                "ytarget_hit_tracker": empty_y_hit,
-                "ytarget_hit_calo": empty_y_hit,
                 # IDEA_o1_v03 does not produce reconstructed PFOs.
                 "genmet": float(genmet[local_iev]),
                 "genjet": get_feature_matrix(genjets[local_iev], ["pt", "eta", "phi", "energy"]),
@@ -1646,24 +2071,255 @@ def process_one_file_idea(fn: str, ofn: str, first_event: int = 0, num_events: i
             ofn,
         )
         print(
-            f"idea_postprocessing: parquet write completed in {time.monotonic() - write_started:.1f}s; " f"total={time.monotonic() - started:.1f}s",
+            f"idea_postprocessing: parquet write completed in {time.monotonic() - write_started:.1f}s; total={time.monotonic() - started:.1f}s",
             flush=True,
         )
 
 
-def process_one_file(fn: str, ofn: str, detector: str, first_event: int = 0, num_events: int = -1) -> None:
+FULL_VIEW_FIELDS = {
+    "ylabel_track",
+    "ylabel_cluster",
+    "ylabel_hit_tracker",
+    "ylabel_hit_calo",
+    "target_particles",
+    "target_instances",
+    "target_energy_accounting",
+    "targetjet_full",
+}
 
-    # output exists, do not recreate
+
+def _has_full_targets(ofn: str) -> bool:
+    try:
+        fields = set(awkward.metadata_from_parquet(ofn)["form"].fields)
+    except Exception:
+        return False
+    return FULL_VIEW_FIELDS.issubset(fields)
+
+
+def _validate_cached_idea_tracks(filename: str, track_source: str) -> None:
+    if track_source not in {"fitted", "truth_seeded"}:
+        raise ValueError(f"Unknown IDEA track source: {track_source}")
+    expected = TRACK_SOURCE if track_source == "fitted" else PROXY_TRACK_SOURCE
+    cached = awkward.from_parquet(filename)
+    try:
+        validate_track_provenance(cached, expected)
+    except ValueError as error:
+        raise ValueError("Cached IDEA parquet has incompatible track provenance. Choose a new output directory or regenerate it.") from error
+
+
+def _file_digest(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _ild_file_provenance(filename):
+    code_files = [
+        Path(__file__),
+        Path(__file__).with_name("ild.py"),
+        Path(__file__).parents[1] / "target_building.py",
+        Path(__file__).parents[2] / "conf.py",
+    ]
+    return {
+        **ILD_PROVENANCE,
+        "metadata_input_file": Path(filename).name,
+        "metadata_input_sha256": _file_digest(filename),
+        "metadata_postprocessor_sha256": hashlib.sha256("".join(_file_digest(path) for path in code_files).encode()).hexdigest(),
+    }
+
+
+def _validate_cached_ild_tracks(filename, source):
+    expected_fields = _ild_file_provenance(source)
+    try:
+        cached = awkward.from_parquet(filename, columns=list(expected_fields))
+        for field, expected in expected_fields.items():
+            values = awkward.to_list(cached[field])
+            if not isinstance(values, list) or not values or any(value != expected for value in values):
+                raise ValueError(f"Incompatible {field}")
+    except (ValueError, KeyError) as error:
+        raise ValueError(f"Cached ILD parquet {filename} has incompatible provenance; regenerate it") from error
+
+
+def _tracker_link_branches(relations, include_collection_ids=False):
+    branches = []
+    for relation, sim in relations.values():
+        for side in ("from", "to"):
+            branches.append(f"_{relation}_{side}/_{relation}_{side}.index")
+            if include_collection_ids:
+                branches.append(f"_{relation}_{side}/_{relation}_{side}.collectionID")
+        branches.extend([f"_{sim}_particle/_{sim}_particle.{field}" for field in ("index", "collectionID")])
+    return list(dict.fromkeys(branches))
+
+
+def _validate_ild_collection_ids(tree, links, collection_ids, track_collection):
+    for side, expected in (("from", track_collection), ("to", mc_coll)):
+        actual = awkward.flatten(links[f"_SiTracksMCTruthLink_{side}/_SiTracksMCTruthLink_{side}.collectionID"])
+        if not bool(awkward.all(actual == collection_ids[expected])):
+            raise ValueError(f"ILD track truth links have unexpected {side} collection IDs")
+    for kind, expected in (("tracks", track_collection), ("clusters", "PandoraClusters")):
+        actual = tree[f"_PandoraPFOs_{kind}/_PandoraPFOs_{kind}.collectionID"].array()
+        if not bool(awkward.all(awkward.flatten(actual) == collection_ids[expected])):
+            raise ValueError(f"PandoraPFOs reference unexpected {kind} collections")
+
+
+def remap_calohit_link_collections(calohit_links: awkward.Array, link_to_cluster: Dict[str, str], collectionIDs: Dict[str, int]) -> awkward.Array:
+    """Point CalohitMCTruthLink at the hit collections the clusters reference, when it links index-aligned
+    copies of them (MAIA: Digi instead of Rec, same index = same cell)."""
+    colids = {collectionIDs[a]: collectionIDs[b] for a, b in link_to_cluster.items()}
+    key = "_CalohitMCTruthLink_from/_CalohitMCTruthLink_from.collectionID"
+    calohit_links[key] = awkward.Array([[colids.get(int(x), int(x)) for x in ev] for ev in calohit_links[key]])
+    return calohit_links
+
+
+def check_track_references(
+    tree: Any, prop_data: Any, sitrack_links: Any, detector_cfg: EDM4HEP.Detector, collectionIDs_reverse: Dict[int, str]
+) -> None:
+    """The truth links, the PFOs and the track subset must reference tracks by index into the track collection."""
+    track_coll = detector_cfg.track_collection
+    references = {
+        detector_cfg.track_truth_collection: sitrack_links["_SiTracksMCTruthLink_from/_SiTracksMCTruthLink_from.collectionID"],
+        "PandoraPFOs": tree["_PandoraPFOs_tracks/_PandoraPFOs_tracks.collectionID"].array(),
+    }
+    if detector_cfg.track_subset:
+        subset = f"{detector_cfg.track_subset}_objIdx"
+        references[detector_cfg.track_subset] = prop_data[subset][f"{subset}.collectionID"]
+    for name, colids in references.items():
+        other = {collectionIDs_reverse.get(int(c), c) for c in np.unique(awkward.to_numpy(awkward.flatten(colids)))} - {track_coll}
+        if other:
+            raise ValueError(f"{name} references tracks in {sorted(other)}, expected {track_coll}")
+
+
+def pfo_track_indices(prop_data: Any, iev: int, idx_rp_to_track: Any, detector_cfg: EDM4HEP.Detector) -> np.ndarray:
+    """The PFO track references, indices into the track collection, as indices among the selected tracks."""
+    _, position = track_selection(prop_data, iev, detector_cfg.track_collection, detector_cfg.track_subset)
+    rp_tracks = position[awkward.to_numpy(idx_rp_to_track).astype(np.int64)]
+    if np.any(rp_tracks < 0):
+        raise ValueError(f"event {iev}: PandoraPFOs use tracks outside {detector_cfg.track_subset}")
+    return rp_tracks
+
+
+def _read_pf_properties(tree, detector_cfg, include_track_refs=False):
+    track_coll = detector_cfg.track_collection
+    mc_coll = detector_cfg.mc_collection
+    return tree.arrays(
+        [
+            mc_coll,
+            f"{mc_coll}.PDG",
+            f"{mc_coll}.momentum.x",
+            f"{mc_coll}.momentum.y",
+            f"{mc_coll}.momentum.z",
+            f"{mc_coll}.mass",
+            f"{mc_coll}.charge",
+            f"{mc_coll}.generatorStatus",
+            f"{mc_coll}.simulatorStatus",
+            f"{mc_coll}.daughters_begin",
+            f"{mc_coll}.daughters_end",
+            f"_{mc_coll}_daughters/_{mc_coll}_daughters.index",
+            f"{mc_coll}.vertex.x",
+            f"{mc_coll}.vertex.y",
+            f"{mc_coll}.vertex.z",
+            track_coll,
+            f"_{track_coll}_trackStates",
+            "PandoraClusters",
+            "_PandoraClusters_hits/_PandoraClusters_hits.index",
+            "_PandoraClusters_hits/_PandoraClusters_hits.collectionID",
+            "PandoraPFOs",
+        ]
+        + ([f"{track_coll}_dQdx"] if detector_cfg.track_has_dqdx else [])
+        + ([f"{detector_cfg.track_subset}_objIdx"] if detector_cfg.track_subset else [])
+        + ([f"_{track_coll}_trackerHits/_{track_coll}_trackerHits.{field}" for field in ("index", "collectionID")] if include_track_refs else [])
+    )
+
+
+def _read_track_truth_links(tree, detector_cfg, collectionIDs, validate_ild=False):
+    track_coll = detector_cfg.track_collection
+    truth_collection = detector_cfg.track_truth_collection
+    sitrack_links = tree.arrays(
+        [
+            f"{truth_collection}.weight",
+            f"_{truth_collection}_to/_{truth_collection}_to.collectionID",
+            f"_{truth_collection}_to/_{truth_collection}_to.index",
+            f"_{truth_collection}_from/_{truth_collection}_from.collectionID",
+            f"_{truth_collection}_from/_{truth_collection}_from.index",
+        ]
+    )
+    sitrack_links = awkward.Record({k.replace(truth_collection, "SiTracksMCTruthLink"): sitrack_links[k] for k in sitrack_links.fields})
+    if validate_ild:
+        _validate_ild_collection_ids(tree, sitrack_links, collectionIDs, track_coll)
+
+    return sitrack_links
+
+
+def _assign_target_jets(ytarget_track, ytarget_cluster):
+    # cluster target particles to jets, save per-particle jet index
+    ytarget = np.concatenate([ytarget_track, ytarget_cluster], axis=0)
+    ytarget_constituents = -1 * np.ones(len(ytarget), dtype=np.int64)
+    valid = ytarget[:, 0] != 0
+    # jet constituent indices enumerate the selected rows; map them back to rows before masking
+    index_mapping = np.flatnonzero(valid)
+    ytarget = ytarget[valid]
+    ytarget_p4 = ytarget[:, 2:7]
+    ytarget_p4 = vector.awk(
+        awkward.zip(
+            {
+                "pt": ytarget_p4[:, 0],
+                "eta": ytarget_p4[:, 1],
+                "phi": np.arctan2(ytarget_p4[:, 2], ytarget_p4[:, 3]),
+                "energy": ytarget_p4[:, 4],
+            }
+        )
+    )
+    target_jets, target_jets_indices = compute_jets(ytarget_p4, with_indices=True)
+    sorted_jet_idx = awkward.argsort(target_jets.pt, axis=-1, ascending=False).to_list()
+    target_jets_indices = target_jets_indices.to_list()
+    for jet_idx in sorted_jet_idx:
+        jet_constituents = [index_mapping[idx] for idx in target_jets_indices[jet_idx]]  # map back to constituent index *before* masking
+        ytarget_constituents[jet_constituents] = jet_idx
+    ytarget_track_constituents = ytarget_constituents[: len(ytarget_track)]
+    ytarget_cluster_constituents = ytarget_constituents[len(ytarget_track) :]
+    ytarget_track[:, particle_feature_order.index("jet_idx")] = ytarget_track_constituents
+    ytarget_cluster[:, particle_feature_order.index("jet_idx")] = ytarget_cluster_constituents
+
+    return target_jets
+
+
+def process_one_file(
+    fn: str,
+    ofn: str,
+    detector: str,
+    first_event: int = 0,
+    num_events: int = -1,
+    idea_track_source: str = "fitted",
+) -> None:
     if os.path.isfile(ofn) and num_events == -1 and first_event == 0:
-        print("{} exists".format(ofn))
-        return
+        # An output with incompatible provenance is an error, never silently replaced.
+        if detector == "idea":
+            _validate_cached_idea_tracks(ofn, idea_track_source)
+        elif detector == "ild":
+            _validate_cached_ild_tracks(ofn, fn)
+        # A complete output with the full target view can be reused; one without it is regenerated.
+        if _has_full_targets(ofn):
+            print("{} exists".format(ofn))
+            return
 
     if detector == "idea":
-        process_one_file_idea(fn, ofn, first_event, num_events)
+        process_one_file_idea(fn, ofn, first_event, num_events, track_source=idea_track_source)
         return
 
+    detector_cfg = EDM4HEP.DETECTORS[detector]
+    # this detector's collection names
+    mc_coll = detector_cfg.mc_collection
+    track_coll = detector_cfg.track_collection
+    relations = detector_cfg.tracker_relations or KEY4HEP_TRACKER_HITS
+    ild_provenance = _ild_file_provenance(fn) if detector == "ild" else {}
+
     print("loading {}".format(fn))
-    fi = uproot.open(fn)
+    fi = uproot.open(
+        fn,
+        **({"handler": uproot.source.file.MemmapSource} if os.path.isfile(fn) else {}),
+    )
     arrs = fi["events"]
 
     # map collection ID name to numerical key
@@ -1680,32 +2336,10 @@ def process_one_file(fn: str, ofn: str, detector: str, first_event: int = 0, num
     }
     collectionIDs_reverse = {v: k for (k, v) in collectionIDs.items()}
     cellid_encodings = get_cellid_encodings(fi)
-    if detector == "maia" and not cellid_encodings:
-        print("MAIA has no CellIDEncoding metadata: tracker system/side/layer are unknown (zero); use track/cluster inputs only.")
+    if not detector_cfg.require_cellid_encoding and not cellid_encodings:
+        print(f"{detector} has no CellIDEncoding metadata: tracker system/side/layer are unknown (zero).")
 
-    prop_data = arrs.arrays(
-        [
-            mc_coll,
-            f"{mc_coll}.PDG",
-            f"{mc_coll}.momentum.x",
-            f"{mc_coll}.momentum.y",
-            f"{mc_coll}.momentum.z",
-            f"{mc_coll}.mass",
-            f"{mc_coll}.charge",
-            f"{mc_coll}.generatorStatus",
-            f"{mc_coll}.simulatorStatus",
-            f"{mc_coll}.daughters_begin",
-            f"{mc_coll}.daughters_end",
-            f"_{mc_coll}_daughters/_{mc_coll}_daughters.index",
-            track_coll,
-            f"_{track_coll}_trackStates",
-            "PandoraClusters",
-            "_PandoraClusters_hits/_PandoraClusters_hits.index",
-            "_PandoraClusters_hits/_PandoraClusters_hits.collectionID",
-            "PandoraPFOs",
-            f"{track_coll}_dQdx",
-        ]
-    )
+    prop_data = _read_pf_properties(arrs, detector_cfg, detector == "ild")
     calohit_links = arrs.arrays(
         [
             "CalohitMCTruthLink.weight",
@@ -1715,53 +2349,17 @@ def process_one_file(fn: str, ofn: str, detector: str, first_event: int = 0, num
             "_CalohitMCTruthLink_from/_CalohitMCTruthLink_from.index",
         ]
     )
-    if detector == "maia":
-        # CalohitMCTruthLink references Digi hits, but PandoraClusters references Rec hits.
-        # Since Digi and Rec hits have identical ordering (same index = same cell),
-        # remap the Digi collection IDs in the link to their Rec counterparts.
-        _digi_colls = [
-            "EcalBarrelCollectionDigi",
-            "EcalEndcapCollectionDigi",
-            "HcalBarrelCollectionDigi",
-            "HcalEndcapCollectionDigi",
-        ]
-        _rec_colls = [
-            "EcalBarrelCollectionRec",
-            "EcalEndcapCollectionRec",
-            "HcalBarrelCollectionRec",
-            "HcalEndcapCollectionRec",
-        ]
-        _digi_to_rec_colid = {collectionIDs[d]: collectionIDs[r] for d, r in zip(_digi_colls, _rec_colls)}
-        _from_colid_key = "_CalohitMCTruthLink_from/_CalohitMCTruthLink_from.collectionID"
-        calohit_links[_from_colid_key] = awkward.Array(
-            [[_digi_to_rec_colid.get(int(x), int(x)) for x in ev] for ev in calohit_links[_from_colid_key]]
-        )
-    sitrack_links = arrs.arrays(
-        [
-            "SiTracksMCTruthLink.weight",
-            "_SiTracksMCTruthLink_to/_SiTracksMCTruthLink_to.collectionID",
-            "_SiTracksMCTruthLink_to/_SiTracksMCTruthLink_to.index",
-            "_SiTracksMCTruthLink_from/_SiTracksMCTruthLink_from.collectionID",
-            "_SiTracksMCTruthLink_from/_SiTracksMCTruthLink_from.index",
-        ]
-    )
+    if detector_cfg.calohit_link_collections:
+        calohit_links = remap_calohit_link_collections(calohit_links, detector_cfg.calohit_link_collections, collectionIDs)
+    sitrack_links = _read_track_truth_links(arrs, detector_cfg, collectionIDs, detector == "ild")
+    check_track_references(arrs, prop_data, sitrack_links, detector_cfg, collectionIDs_reverse)
 
-    tracker_link_branches = []
-    for rel_name in tracker_hit_relations.values():
-        tracker_link_branches.extend(
-            [
-                f"_{rel_name}_from/_{rel_name}_from.index",
-                f"_{rel_name}_to/_{rel_name}_to.index",
-            ]
-        )
-    for sim_name in tracker_hit_sim.values():
-        tracker_link_branches.extend(
-            [
-                f"_{sim_name}_particle/_{sim_name}_particle.index",
-                f"_{sim_name}_particle/_{sim_name}_particle.collectionID",
-            ]
-        )
-    tracker_links = arrs.arrays(tracker_link_branches)
+    tracker_link_branches = _tracker_link_branches(relations, detector == "ild")
+    for _, sim_name in relations.values():
+        # Per-hit simulated momentum and the produced-by-secondary flag for the full view labels.
+        sim_fields = [f"{sim_name}/{sim_name}.{field}" for field in ("momentum.x", "momentum.y", "momentum.z", "quality")]
+        tracker_link_branches.extend(branch for branch in sim_fields if branch in arrs)
+    tracker_links = arrs.arrays(list(dict.fromkeys(tracker_link_branches)))
     mcp_id = collectionIDs[mc_coll]
 
     # maps the recoparticle track/cluster index (in tracks_begin,end and clusters_begin,end)
@@ -1769,10 +2367,6 @@ def process_one_file(fn: str, ofn: str, detector: str, first_event: int = 0, num
     idx_rp_to_cluster = arrs["_PandoraPFOs_clusters/_PandoraPFOs_clusters.index"].array()
     idx_rp_to_track = arrs["_PandoraPFOs_tracks/_PandoraPFOs_tracks.index"].array()
 
-    try:
-        detector_cfg = EDM4HEP.DETECTORS[detector]
-    except KeyError:
-        raise ValueError(f"Unknown detector type: {detector}. Available detectors: {list(EDM4HEP.DETECTORS.keys())}")
     b_field = detector_cfg.b_field
     hit_collections = detector_cfg.hit_collections
     # a muon collection that is not read would leave the cluster muon features silently zero
@@ -1780,6 +2374,8 @@ def process_one_file(fn: str, ofn: str, detector: str, first_event: int = 0, num
     if unread_muon_collections:
         raise ValueError(f"Muon collections {unread_muon_collections} are not among the hit collections read for {detector}")
     muon_collection_ids = tuple(collectionIDs[c] for c in detector_cfg.muon_collections)
+    for relation in detector_cfg.hit_truth_relations:
+        calohit_links = append_relation_truth_links(calohit_links, arrs, relation, collectionIDs, mcp_id)
 
     hit_data = {}
     for k in hit_collections:
@@ -1836,7 +2432,6 @@ def process_one_file(fn: str, ofn: str, detector: str, first_event: int = 0, num
         num_events = arrs.num_entries - first_event
 
     for iev in tqdm.tqdm(range(first_event, first_event + num_events), total=num_events):
-
         # get the reco particles
         reco_arr = get_reco_properties(prop_data, iev)
 
@@ -1878,12 +2473,36 @@ def process_one_file(fn: str, ofn: str, detector: str, first_event: int = 0, num
                 cellid_encodings,
                 detector_cfg.require_cellid_encoding,
                 muon_collection_ids,
+                track_coll,
+                relations,
+                detector_cfg.track_has_dqdx,
+                detector == "ild",
+                track_ecal_entry=detector_cfg.track_ecal_entry,
+                cluster_angles_from_position=detector_cfg.cluster_angles_from_position,
+                mc_collection=mc_coll,
+                track_subset=detector_cfg.track_subset,
             )
         except ValueError as e:
+            if detector == "ild":
+                raise
             print(f"Skipping event {iev} because it has no visible particles: {e}")
             continue
 
+        # Cluster-independent targets and per-element truth labels for the full view.
+        # Built before the track/cluster cleaning, which merges particles for the PF view only.
+        full_targets = build_full_targets(
+            gpdata.truth,
+            gpdata.gen_features,
+            len(gpdata.track_features["type"]),
+            len(gpdata.cluster_features["type"]),
+            source_energy=float(awkward.sum(mc_st1_p4[iev].energy)),
+            jetdef=jetdef,
+            jet_ptcut=jet_ptcut,
+        )
+
         # find the reconstructable genparticles and associate them to the best track/cluster
+        premerge_energy = float(awkward.sum(gpdata.gen_features["energy"]))
+        premerge_particles = len(gpdata.gen_features["energy"])
         (
             gpdata_cleaned,
             gp_to_obj,
@@ -1891,11 +2510,10 @@ def process_one_file(fn: str, ofn: str, detector: str, first_event: int = 0, num
             track_to_gp_inclusive,
             cluster_to_gp_inclusive,
             hit_to_gp_inclusive,
-        ) = assign_genparticles_to_obj_and_merge(gpdata)
+        ) = assign_genparticles_to_obj_and_merge(gpdata, assignment=detector_cfg.target_assignment)
 
         n_tracks = len(gpdata_cleaned.track_features["type"])
         n_clusters = len(gpdata_cleaned.cluster_features["type"])
-        n_hits = len(gpdata_cleaned.hit_features["type"])
         n_gps = len(gpdata_cleaned.gen_features["PDG"])
 
         assert len(gp_to_obj) == len(gpdata_cleaned.gen_features["PDG"])
@@ -1903,20 +2521,21 @@ def process_one_file(fn: str, ofn: str, detector: str, first_event: int = 0, num
 
         # for each reco particle, find the tracks and clusters associated with it
         # construct track/cluster -> recoparticle maps
-        track_to_rp, cluster_to_rp = get_recoptcl_to_obj(n_rps, reco_arr, idx_rp_to_track[iev], idx_rp_to_cluster[iev])
+        if detector == "ild":
+            track_to_rp, cluster_to_rp = pfo_representatives(
+                reco_arr, idx_rp_to_track[iev], idx_rp_to_cluster[iev], gpdata_cleaned.track_features["p"], gpdata_cleaned.cluster_features["energy"]
+            )
+        else:
+            rp_tracks = pfo_track_indices(prop_data, iev, idx_rp_to_track[iev], detector_cfg)
+            track_to_rp, cluster_to_rp = get_recoptcl_to_obj(n_rps, reco_arr, rp_tracks, idx_rp_to_cluster[iev])
 
-        # get the track/cluster/hit -> genparticle map (exclusive)
+        # get the track/cluster -> genparticle map (exclusive)
         track_to_gp_exclusive_map = {itrk: igp for igp, itrk in enumerate(gp_to_obj[:, 0]) if itrk != -1}
         cluster_to_gp_exclusive_map = {icl: igp for igp, icl in enumerate(gp_to_obj[:, 1]) if icl != -1}
-        hit_to_gp_exclusive_map = {ihit: igp for igp, ihit in enumerate(gp_to_hit_idx) if ihit != -1}
 
         used_gps = np.zeros(n_gps, dtype=np.int64)
         track_to_gp_exclusive = assign_to_recoobj(n_tracks, track_to_gp_exclusive_map, used_gps)
         cluster_to_gp_exclusive = assign_to_recoobj(n_clusters, cluster_to_gp_exclusive_map, used_gps)
-
-        # assignment between the target particles and hits separately
-        used_gps_hit = np.zeros(n_gps, dtype=np.int64)
-        hit_to_gp_exclusive = assign_to_recoobj(n_hits, hit_to_gp_exclusive_map, used_gps_hit)
 
         # all genparticles must be assigned to some track or cluster
         if not np.all(used_gps == 1):
@@ -1931,19 +2550,6 @@ def process_one_file(fn: str, ofn: str, detector: str, first_event: int = 0, num
                 )
         assert np.all(used_gps == 1)
 
-        # all genparticles must be assigned to some hit.
-        if not np.all(used_gps_hit == 1):
-            for idx in np.where(used_gps_hit == 0)[0]:
-                print(
-                    "ERROR: iev={} genparticle idx={}, PID={}, pt={:.2f} not assigned to any hit".format(
-                        iev,
-                        idx,
-                        gpdata_cleaned.gen_features["PDG"][idx],
-                        gpdata_cleaned.gen_features["pt"][idx],
-                    )
-                )
-        assert np.all(used_gps_hit == 1)
-
         used_rps = np.zeros(n_rps, dtype=np.int64)
         track_to_rp_all = assign_to_recoobj(n_tracks, track_to_rp, used_rps)
         cluster_to_rp_all = assign_to_recoobj(n_clusters, cluster_to_rp, used_rps)
@@ -1956,19 +2562,12 @@ def process_one_file(fn: str, ofn: str, detector: str, first_event: int = 0, num
         # respecting the forcing logic (tracks=charged, clusters=neutral) so that
         # hits, tracks, and clusters all agree on the same identity for a given particle.
         gps_canonical = get_feature_matrix(gpdata_cleaned.gen_features, particle_feature_order)
+        gp_charge_flip = np.zeros(n_gps, dtype=bool)
         for igp in range(n_gps):
-            p = gps_canonical[igp, 0]  # PDG
-            c = gps_canonical[igp, 1]  # Charge
-
             # Determine the "forced" PID based on where this particle is represented
-            if gp_to_obj[igp, 0] != -1:  # Represented by a track
-                pid_forced = map_neutral_to_charged(map_pdgid_to_candid(p, c))
-            elif gp_to_obj[igp, 1] != -1:  # Represented by a cluster
-                pid_forced = map_charged_to_neutral(map_pdgid_to_candid(p, c))
-            else:  # Hit-only or merged (should not happen for cleaned GPs but for safety)
-                pid_forced = map_pdgid_to_candid(p, c)
-
-            gps_canonical[igp, 0] = pid_forced
+            gps_canonical[igp, 0], gp_charge_flip[igp] = represented_pid(
+                gps_canonical[igp, 0], gps_canonical[igp, 1], gp_to_obj[igp, 0] != -1, gp_to_obj[igp, 1] != -1
+            )
 
         PN_IDX = particle_feature_order.index("particle_number")
 
@@ -1993,16 +2592,6 @@ def process_one_file(fn: str, ofn: str, detector: str, first_event: int = 0, num
         mask_cluster_inclusive_only = (cluster_to_gp_inclusive != -1) & (~mask_cluster_exclusive)
         gps_cluster[mask_cluster_inclusive_only, PN_IDX] = gps_canonical[cluster_to_gp_inclusive[mask_cluster_inclusive_only], PN_IDX]
 
-        # 3. Fill Hits
-        gps_hit = np.zeros((n_hits, gps_canonical.shape[1]), dtype=np.float32)
-        # Exclusive matching takes priority for both properties and PN
-        mask_hit_exclusive = hit_to_gp_exclusive != -1
-        gps_hit[mask_hit_exclusive] = gps_canonical[hit_to_gp_exclusive[mask_hit_exclusive]]
-
-        # Inclusive matching only fills PN for elements that aren't already representatives
-        mask_hit_inclusive_only = (hit_to_gp_inclusive != -1) & (~mask_hit_exclusive)
-        gps_hit[mask_hit_inclusive_only, PN_IDX] = gps_canonical[hit_to_gp_inclusive[mask_hit_inclusive_only], PN_IDX]
-
         rps_track = get_particle_feature_matrix(track_to_rp_all, reco_features, particle_feature_order)
         rps_track[:, 0] = np.array([map_neutral_to_charged(map_pdgid_to_candid(p, c)) for p, c in zip(rps_track[:, 0], rps_track[:, 1])])
         rps_cluster = get_particle_feature_matrix(cluster_to_rp_all, reco_features, particle_feature_order)
@@ -2019,20 +2608,30 @@ def process_one_file(fn: str, ofn: str, detector: str, first_event: int = 0, num
         assert np.all(gps_cluster[:, 1] == 0)
         assert np.all(rps_cluster[:, 1] == 0)
 
-        X_track = get_feature_matrix(gpdata_cleaned.track_features, track_feature_order)
+        X_track = get_feature_matrix(gpdata_cleaned.track_features, detector_cfg.track_feature_names())
         X_cluster = get_feature_matrix(gpdata_cleaned.cluster_features, cluster_feature_order)
         X_hit = get_feature_matrix(gpdata_cleaned.hit_features, hit_feature_order)
 
-        mask_tracker = gpdata_cleaned.hit_features["subdetector"] == 3
-        mask_calo = gpdata_cleaned.hit_features["subdetector"] != 3
+        mask_tracker = np.asarray(gpdata_cleaned.hit_features["subdetector"]) == 3
+        mask_calo = ~mask_tracker
+        # The full-view hit labels were built on gpdata; the PF cleaning must not reorder hits.
+        assert np.array_equal(mask_tracker, np.asarray(gpdata.truth.is_tracker_hit))
+        assert len(full_targets["ylabel_hit_tracker"]) == mask_tracker.sum()
+        assert len(full_targets["ylabel_hit_calo"]) == mask_calo.sum()
+        assert len(full_targets["ylabel_track"]) == n_tracks and len(full_targets["ylabel_cluster"]) == n_clusters
 
         X_hit_tracker = X_hit[mask_tracker]
         X_hit_calo = X_hit[mask_calo]
 
         ytarget_track = gps_track
         ytarget_cluster = gps_cluster
-        ytarget_hit_tracker = gps_hit[mask_tracker]
-        ytarget_hit_calo = gps_hit[mask_calo]
+
+        # rows whose target changed charge to fit its element; rows without a target are False
+        def charge_flip(element_to_gp):
+            flip = np.zeros(len(element_to_gp), dtype=bool)
+            flip[element_to_gp != -1] = gp_charge_flip[element_to_gp[element_to_gp != -1]]
+            return flip
+
         ycand_track = rps_track
         ycand_cluster = rps_cluster
 
@@ -2042,42 +2641,10 @@ def process_one_file(fn: str, ofn: str, detector: str, first_event: int = 0, num
         sanitize(X_hit_calo)
         sanitize(ytarget_track)
         sanitize(ytarget_cluster)
-        sanitize(ytarget_hit_tracker)
-        sanitize(ytarget_hit_calo)
         sanitize(ycand_track)
         sanitize(ycand_cluster)
 
-        # cluster target particles to jets, save per-particle jet index
-        ytarget = np.concatenate([ytarget_track, ytarget_cluster], axis=0)
-        ytarget_constituents = -1 * np.ones(len(ytarget), dtype=np.int64)
-        valid = ytarget[:, 0] != 0
-        # save mapping of index after masking -> index before masking as numpy array
-        # inspired from:
-        # https://stackoverflow.com/questions/432112/1044443#comment54747416_1044443
-        cumsum = np.cumsum(valid) - 1
-        _, index_mapping = np.unique(cumsum, return_index=True)
-        ytarget = ytarget[valid]
-        ytarget_p4 = ytarget[:, 2:7]
-        ytarget_p4 = vector.awk(
-            awkward.zip(
-                {
-                    "pt": ytarget_p4[:, 0],
-                    "eta": ytarget_p4[:, 1],
-                    "phi": np.arctan2(ytarget_p4[:, 2], ytarget_p4[:, 3]),
-                    "energy": ytarget_p4[:, 4],
-                }
-            )
-        )
-        target_jets, target_jets_indices = compute_jets(ytarget_p4, with_indices=True)
-        sorted_jet_idx = awkward.argsort(target_jets.pt, axis=-1, ascending=False).to_list()
-        target_jets_indices = target_jets_indices.to_list()
-        for jet_idx in sorted_jet_idx:
-            jet_constituents = [index_mapping[idx] for idx in target_jets_indices[jet_idx]]  # map back to constituent index *before* masking
-            ytarget_constituents[jet_constituents] = jet_idx
-        ytarget_track_constituents = ytarget_constituents[: len(ytarget_track)]
-        ytarget_cluster_constituents = ytarget_constituents[len(ytarget_track) :]
-        ytarget_track[:, particle_feature_order.index("jet_idx")] = ytarget_track_constituents
-        ytarget_cluster[:, particle_feature_order.index("jet_idx")] = ytarget_cluster_constituents
+        target_jets = _assign_target_jets(ytarget_track, ytarget_cluster)
 
         this_ev: EventRecord = {
             # if we want to train on clusters
@@ -2085,19 +2652,30 @@ def process_one_file(fn: str, ofn: str, detector: str, first_event: int = 0, num
             "X_cluster": X_cluster,
             "ytarget_track": ytarget_track,
             "ytarget_cluster": ytarget_cluster,
-            # if we want to train on hits
+            # raw hits; their targets are in the full view (full_targets)
             "X_hit_tracker": X_hit_tracker,
             "X_hit_calo": X_hit_calo,
-            "ytarget_hit_tracker": ytarget_hit_tracker,
-            "ytarget_hit_calo": ytarget_hit_calo,
             # these are used for validation only
             "ycand_track": ycand_track,
             "ycand_cluster": ycand_cluster,
             "genmet": float(met_st1[iev]),
             "genjet": get_feature_matrix(genjets_st1[iev], ["pt", "eta", "phi", "energy"]),
             "targetjet": get_feature_matrix(target_jets, ["pt", "eta", "phi", "energy"]),
+            "ytarget_track_charge_flip": charge_flip(track_to_gp_exclusive),
+            "ytarget_cluster_charge_flip": charge_flip(cluster_to_gp_exclusive),
         }
+        this_ev.update(full_targets)
         ret.append(this_ev)
+
+        if detector == "ild":
+            this_ev.update(
+                **ild_provenance,
+                metadata_event_index=iev,
+                metadata_premerge_energy=premerge_energy,
+                metadata_premerge_particles=premerge_particles,
+                metadata_retained_particles=n_gps,
+                metadata_target_energy=float(np.sum(ytarget_track[:, 6]) + np.sum(ytarget_cluster[:, 6])),
+            )
 
     if len(ret) == 0:
         return
@@ -2119,6 +2697,12 @@ def parse_args() -> Any:
         choices=list(EDM4HEP.DETECTORS.keys()),
         help=f"detector scenario from mlpf/conf.py ({', '.join(EDM4HEP.DETECTORS.keys())})",
     )
+    parser.add_argument(
+        "--idea-track-source",
+        choices=["fitted", "truth_seeded"],
+        default="fitted",
+        help="IDEA track inputs; proxy tracks require explicit legacy mode",
+    )
     parser.add_argument("--first-event", type=int, default=0, help="first event to process")
     parser.add_argument("--num-events", type=int, default=-1, help="number of events to process")
 
@@ -2127,6 +2711,7 @@ def parse_args() -> Any:
 
 
 def process(args: Any) -> None:
+    os.makedirs(args.outpath, exist_ok=True)
 
     if os.path.isdir(args.input) is True:
         print("Will process all files in " + args.input)
@@ -2134,32 +2719,13 @@ def process(args: Any) -> None:
         flist = glob.glob(args.input + "/*.root")
         for infile in flist:
             outfile = os.path.join(args.outpath, os.path.basename(infile).split(".")[0] + ".parquet")
-            process_one_file(infile, outfile, args.detector, args.first_event, args.num_events)
+            process_one_file(infile, outfile, args.detector, args.first_event, args.num_events, getattr(args, "idea_track_source", "fitted"))
     else:
         infile = args.input
         outfile = os.path.join(args.outpath, os.path.basename(infile).split(".")[0] + ".parquet")
-        process_one_file(infile, outfile, args.detector, args.first_event, args.num_events)
+        process_one_file(infile, outfile, args.detector, args.first_event, args.num_events, getattr(args, "idea_track_source", "fitted"))
 
 
 if __name__ == "__main__":
     args = parse_args()
-    if args.detector == "maia":
-        # override global collection names (find a better way to do this)
-        mc_coll = "MCParticle"
-        tracker_hit_relations = {
-            "IBTrackerHits": "IBTrackerHitsRelations",
-            "IETrackerHits": "IETrackerHitsRelations",
-            "OBTrackerHits": "OBTrackerHitsRelations",
-            "OETrackerHits": "OETrackerHitsRelations",
-            "VBTrackerHits": "VBTrackerHitsRelations",
-            "VETrackerHits": "VETrackerHitsRelations",
-        }
-        tracker_hit_sim = {
-            "IBTrackerHits": "InnerTrackerBarrelCollection",
-            "IETrackerHits": "InnerTrackerEndcapCollection",
-            "OBTrackerHits": "OuterTrackerBarrelCollection",
-            "OETrackerHits": "OuterTrackerEndcapCollection",
-            "VBTrackerHits": "VertexBarrelCollection",
-            "VETrackerHits": "VertexEndcapCollection",
-        }
     process(args)

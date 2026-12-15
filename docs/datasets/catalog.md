@@ -2,28 +2,27 @@
 
 Use this page to choose a detector, input representation, dataset name, and compatible model recipe. The [download guide](download.md) covers published data, while the [generation guide](generate.md) covers custom data production.
 
-## Choose an input representation
+## Choose a representation, then a detector and sample
 
-Track-and-cluster datasets (`*_pf`) are the supported default and contain substantially fewer input elements per event. Choose a hit dataset (`*_hits`) for studies that need tracker and calorimeter hits. Hit datasets use dedicated model recipes and require more memory; see [Hit-based datasets](hit-based.md).
+Start with the input representation. Each detector page lists its physics samples, exact TFDS names, schema versions, and compatible model recipes. Pileup conditions distinguish samples within a detector.
 
-## Current recipes
+| Input representation | Detector or dataset family | Typical use |
+|---|---|---|
+| [Tracks and clusters](track-cluster.md) | [CMS](cms.md), [CLD](cld.md), [CLICdet](clic.md), [ColliderML](colliderml.md), [MAIA](maia.md), [IDEA](idea.md), [ILD@FCC-ee](ild.md) | Reconstructed tracks and calorimeter clusters; the default starting point for CMS, CLD, and CLIC. |
+| [General: tracks, clusters and hits](full.md) | CLD, CLICdet, ILD@FCC-ee, IDEA, ColliderML and MAIA; see the [dataset list](full.md#datasets) and [detector specifics](full.md#detector-specifics) | Four element kinds per event (tracks, clusters, tracker hits, calorimeter hits) with per-element truth labels; for reconstruction from hits or from any combination of kinds. |
 
-The table describes the recipes on the current development branch. Dataset versions identify the data schema and production. The Python package and model checkpoints have their own versions, so record all three in derived work.
+The catalog includes maintained recipes and explicitly identified partial workflows. A builder's existence does not imply a trained model, physics validation, or public download. Detector pages identify those boundaries. Dataset schema, Python package, and model artifact versions are independent.
 
-| Detector | Input representation | Dataset names | Recipe version | Compatible model recipe |
-|---|---|---|---|---|
-| CMS Run 3, pileup | Tracks and calorimeter clusters | `cms_pf_ttbar`, `cms_pf_qcd`, `cms_pf_ztt` | 3.2.0 | `pyg-cms-v1` |
-| CMS Run 3, no pileup | Tracks and calorimeter clusters | `cms_pf_ttbar_nopu`, `cms_pf_qcd_nopu`, `cms_pf_ztt_nopu` | 3.2.0 | `pyg-cms-v1` |
-| CLD, 365 GeV | Tracks and calorimeter clusters | `cld_edm_ttbar_pf`, `cld_edm_ww_fullhad_pf`, `cld_edm_qq_pf`, `cld_edm_zz_pf` | 3.2.1 | `pyg-cld-v1` (defaults: `ttbar`, `WW`, `qq`) |
-| CLD, 365 GeV | Tracker and calorimeter hits | `cld_edm_ttbar_hits`, `cld_edm_ww_fullhad_hits`, `cld_edm_qq_hits`, `cld_edm_zz_hits` | 3.2.1 | `pyg-cld-hits-v1` (defaults: `ttbar`, `WW`, `qq`) |
-| CLICdet, 380 GeV | Tracks and calorimeter clusters | `clic_edm_ttbar_pf`, `clic_edm_ww_fullhad_pf`, `clic_edm_qq_pf` | 3.2.1 | `pyg-clic-v1` |
-| CLICdet, 380 GeV | Tracker and calorimeter hits | `clic_edm_ttbar_hits`, `clic_edm_ww_fullhad_hits`, `clic_edm_qq_hits` | 3.2.1 | `pyg-clic-hits-v1` |
+After selecting a sample, [download and verify](download.md) published data or follow [dataset generation](generate.md). Full productions and unpublished versions are available to Grid users through [WebDAV](webdav.md). The shared [Key4HEP production guide](key4hep.md) covers both CLD/CLIC representations.
 
-IDEA `0.1.0` datasets support pipeline validation with truth-seeded proxy tracks and an oracle reference. They contain about 10,000 events per sample, or 30,000 events across `ttbar`, fully hadronic `WW`, and inclusive `qq`. The IDEA `0.1.1` recipe computes cluster `sigma_x`, `sigma_y`, and `sigma_z` from associated calorimeter-cell positions and energies; rebuild the Parquet and TFDS files from ROOT to obtain these features. The table focuses on the supported training and research workflows. The IDEA dataset's scope is recorded in [Current capabilities](../science/capabilities.md).
+See [detector event views](event-displays.md) for reusable visualizations of the
+input representations and reference particles, and the
+[general datasets](full.md#event-sizes) for one event in each element kind and the
+number of elements per event.
 
 ## Configuration partitions and event splits
 
-Each recipe defines configuration partitions `1` through `10`. A configuration partition contains its own `train` and `test` event splits: the number identifies the partition, while `train` or `test` identifies the event split. The default model recipes combine all ten partitions. Configuration `1` provides a one-partition subset for a small experiment; the configured training corpus spans all ten.
+CMS, CLD, CLIC, and ColliderML recipes use configuration partitions `1` through `10`; IDEA and ILD@FCC-ee use configuration `1`. A configuration partition contains its own `train` and `test` event splits: the number identifies the partition, while `train` or `test` identifies the event split. The standard ten-partition model recipes combine all ten partitions. Configuration `1` provides a one-partition subset for a small experiment; the configured training corpus spans all ten.
 
 The on-disk layout is:
 
@@ -34,15 +33,35 @@ The on-disk layout is:
 For example:
 
 ```text
-data/tfds/tensorflow_datasets/cld/cld_edm_ttbar_pf/1/3.2.1/
+data/tfds/tensorflow_datasets/cld/cld_edm_ttbar_pf/1/3.4.0/
 ```
 
 Pass the detector-level directory containing the dataset-name directories as `--data-dir`; for this example it is `data/tfds/tensorflow_datasets/cld`.
 
 ## Published availability
 
-As checked on 14 September 2026, the [public Hugging Face dataset repository](https://huggingface.co/datasets/jpata/particleflow/tree/main/tensorflow_datasets) contains configuration `1` of the CLD and CLIC datasets above at their current recipe versions. It also contains older versions and the experimental IDEA datasets. CMS 3.2.0 is currently available through the configured local production workflow.
+The [Hub](https://huggingface.co/datasets/jpata/particleflow/tree/main/tensorflow_datasets) publishes configuration 1 of each dataset. As checked on 1 December 2026 ([revision `aa3317c6`](https://huggingface.co/datasets/jpata/particleflow/tree/aa3317c6fac2c13f67f50917417073a6837e2710/tensorflow_datasets)), these recipe versions are published:
 
-Treat the live Hub tree as the source of truth for publication availability. The `tfds_mapping`, `tfds_hit_mapping`, and model dataset entries in [`particleflow_spec.yaml`](https://github.com/jpata/particleflow/blob/main/particleflow_spec.yaml) define what the current code expects. A usable dataset has a detector, name, configuration, and version that match in both contexts.
+| Representation | Detector | Published datasets | Version | Events (train / test) |
+|---|---|---|---|---|
+| Tracks and clusters | CLD | `cld_edm_{ttbar,ww_fullhad,qq,z_qq,z_tautau}_pf` | 3.4.0 | about 4,500 / 500 per sample |
+| Tracks and clusters | CLICdet | `clic_edm_{ttbar,ww_fullhad,qq,z_qq,z_tautau}_pf` | 3.4.0 | about 4,500 / 500 per sample |
+| Tracks and clusters | IDEA | `idea_edm_{ttbar,ww_fullhad,qq,z_qq,z_tautau}_pf` | 0.5.0 | about 8,000 / 2,000 per sample |
+| Tracks and clusters | ILD@FCC-ee | `ild_edm_{ttbar,ww_fullhad,qq,z_qq,z_tautau}_pf` | 0.2.0 | about 45,000 / 5,000 per sample |
+| Tracks and clusters | ColliderML | `colliderml_{ttbar,dihiggs,ggf,hidden_valley,higgs_portal,zprime,pileup_only}_nopu_pf` | 1.5.0 | about 90,000 / 10,000 per sample; `pileup_only` 553,876 / 61,425 |
+| General | ColliderML | `colliderml_ttbar_full` | 1.0.0 | 90,000 / 10,000 |
 
-For detector-software and sample details, see [CMS](cms.md), [CLD](cld.md), or [CLICdet](clic.md). For scientific provenance and citations, use the [publication map](../science/publications.md) and the dataset record associated with the version you consume.
+The CLD, CLICdet, IDEA and ILD datasets come from the [Key4hep v1.4.0 production](key4hep-50k.md). For CLD and CLICdet, the production has ten configurations; only configuration 1 is on the Hub. Some samples have slightly fewer events than nominal, because postprocessing drops events it cannot convert.
+
+Not yet published at the recipe version:
+
+| Selection | Recipe version | Newest on the Hub |
+|---|---|---|
+| General datasets of CLD, CLICdet, IDEA and ILD@FCC-ee (`*_full`) | 1.0.0 | Not on the Hub; all ten configurations are on the Grid ([WebDAV](webdav.md)), campaign `v1.4.0_50k_full`. The Hub still holds the retired CLD and CLICdet `*_hits` 3.2.2 datasets, which the current code does not read |
+| `colliderml_ttbar_full`, configurations 2–10 | 1.0.0 | On the Grid only; each configuration is about 100 GB |
+| ColliderML pileup-200 tracks and clusters | 1.5.0 | 1.4.0 |
+| CMS, MAIA | | Not published |
+
+The Hub also keeps older track/cluster versions, such as CLD and CLICdet 3.3.0 and IDEA 0.3.0, and CLD `ZZ` up to 3.3.0. The repository's `root/` and `parquet/` directories hold the reconstructed and postprocessed files of the v1.4.0 samples; `parquet/` also has the ColliderML ttbar samples. Use the version your recipe names, and do not rename a dataset directory to a different version.
+
+The `tfds_mapping`, `tfds_full_mapping`, and model dataset entries in [`particleflow_spec.yaml`](https://github.com/jpata/particleflow/blob/main/particleflow_spec.yaml) define what the current code expects. For scientific provenance and citations, use the [publication map](../science/publications.md).

@@ -1,6 +1,7 @@
 import os
 import stat
 import argparse
+import shlex
 from mlpf.utils import load_spec, resolve_path
 
 # Configuration
@@ -23,11 +24,13 @@ def write_bash_script(path, content, project_root=None, tmpdir=None):
         f.write("export OMP_NUM_THREADS=1\n")
         f.write("export OPENBLAS_NUM_THREADS=1\n")
         f.write("export VECLIB_MAXIMUM_THREADS=1\n")
+        # Bytecode written into a container's --writable-tmpfs overlay fills it and leaves corrupt .pyc files.
+        f.write("export PYTHONDONTWRITEBYTECODE=1\n")
         if tmpdir:
-            f.write(f"export TMPDIR={tmpdir}\n")
-            f.write(f"export TEMPDIR={tmpdir}\n")
-            f.write(f"export TEMP={tmpdir}\n")
-            f.write(f"export TMP={tmpdir}\n")
+            f.write(f'export TMPDIR="{tmpdir}/job_${{SLURM_JOB_ID:-manual-$$}}"\n')
+            f.write("export TEMPDIR=$TMPDIR\n")
+            f.write("export TEMP=$TMPDIR\n")
+            f.write("export TMP=$TMPDIR\n")
             f.write("mkdir -p $TMPDIR\n")
         if project_root:
             f.write(f"cd {project_root}\n")
@@ -77,19 +80,23 @@ def get_resource_str(executor, mem, partition, runtime, threads=1, gpus=0, gpu_t
     return ", ".join([f"{k}={v}" for k, v in res.items()])
 
 
-def main():  # noqa: C901
+def main(argv=None, *, spec=None):  # noqa: C901
     parser = argparse.ArgumentParser()
     parser.add_argument("--production", type=str, default="cms_2025_main", help="Production name from spec file")
     parser.add_argument("--ignore-failures", action="store_true", help="Ignore failures in gen/post steps")
     parser.add_argument("--allow-partial", action="store_true", help="Allow partial production by only post-processing successful gen jobs")
-    args = parser.parse_args()
+    parser.add_argument("--jobs-root", default=LOCAL_JOBS_DIR, help="Root for generated scripts and completion markers")
+    parser.add_argument("--steps", nargs="+", choices=["gen", "post", "tfds", "tfds_full", "train"], help="Stages to include")
+    args = parser.parse_args(argv)
 
-    spec = load_spec(SPEC_FILE)
+    if spec is None:
+        spec = load_spec(SPEC_FILE)
 
     if "cms" in args.production:
         req_steps = ["gen", "post", "tfds", "train"]
     elif "cld" in args.production or "clic" in args.production:
-        req_steps = ["gen", "post", "tfds", "tfds_hit", "train"]
+        # key4hep detectors: the general full view replaces the hit and track/calo views
+        req_steps = ["gen", "post", "tfds", "tfds_full", "train"]
     else:
         req_steps = ["gen", "post", "tfds", "train"]
 
@@ -100,15 +107,23 @@ def main():  # noqa: C901
         raise ValueError(f"Production {args.production} not found in {SPEC_FILE}")
 
     prod_config = spec["productions"][args.production]
+    allow_partial = args.allow_partial and prod_config.get("allow_partial", True)
     prod_type = prod_config.get("type", "cms")
     if prod_config.get("generation_only", False):
         req_steps = ["gen"]
+    elif prod_config.get("dataset_only", False):
+        req_steps = ["post", "tfds", "tfds_full"]
+    if prod_config.get("tfds_full_mapping") and "tfds_full" not in req_steps:
+        req_steps.append("tfds_full")
+
+    if args.steps is not None:
+        req_steps = args.steps
 
     # Determine models to train
     models_to_train = []
     # Resolve production type to match with model datasets
     # e.g. "cms_run3" -> "cms", "cld" -> "cld", "clic" -> "clic"
-    prod_key = args.production.split("_")[0] if "cms" in args.production else args.production
+    prod_key = args.production.split("_")[0]
     for mname, mspec in spec.get("models", {}).items():
         if mname == "defaults":
             continue
@@ -136,6 +151,7 @@ def main():  # noqa: C901
     mem_post = memory_config.get("post", 2000)
     mem_tfds = memory_config.get("tfds", 4000)
     mem_train = memory_config.get("train", 8000)
+    gen_threads = prod_config.get("threads", {}).get("gen", 1)
 
     # Resolve workspace dir and TFDS dir
     workspace_dir = resolve_path(prod_config["workspace_dir"], spec)
@@ -148,8 +164,8 @@ def main():  # noqa: C901
     os.makedirs(tmpdir, exist_ok=True)
 
     # Apptainer/Singularity configuration
-    main_container_img = spec["project"].get("container")
-    gen_container_img = prod_config.get("gen_container", main_container_img)
+    main_container_img = resolve_path(spec["project"].get("container", ""), spec)
+    gen_container_img = resolve_path(prod_config.get("gen_container", main_container_img), spec)
 
     bind_mounts = spec["project"].get("bind_mounts", [])
     bind_args = "--writable-tmpfs"
@@ -167,15 +183,16 @@ def main():  # noqa: C901
 
     samples = prod_config["samples"]
     tfds_mappings = prod_config.get("tfds_mapping", {})
-    tfds_hit_mappings = prod_config.get("tfds_hit_mapping", {})
+    tfds_full_mappings = prod_config.get("tfds_full_mapping", {})
 
     # Update jobs dir to include production name to avoid conflicts
-    jobs_dir = f"{LOCAL_JOBS_DIR}/{args.production}"
+    jobs_dir = f"{args.jobs_root}/{args.production}"
 
     ensure_dir(f"{jobs_dir}/gen")
     ensure_dir(f"{jobs_dir}/post")
     ensure_dir(f"{jobs_dir}/tfds")
-    ensure_dir(f"{jobs_dir}/tfds_hit")
+    if tfds_full_mappings or "tfds_full" in req_steps:
+        ensure_dir(f"{jobs_dir}/tfds_full")
     ensure_dir(f"{jobs_dir}/val")
     ensure_dir(tfds_root_dir)
 
@@ -189,7 +206,7 @@ def main():  # noqa: C901
         "gen": {"targets": [], "rules": ""},
         "post": {"targets": [], "rules": ""},
         "tfds": {"targets": [], "rules": ""},
-        "tfds_hit": {"targets": [], "rules": ""},
+        "tfds_full": {"targets": [], "rules": ""},
         "train": {"targets": [], "rules": ""},
         "val": {"targets": [], "rules": ""},
         "val_data": {"targets": [], "rules": ""},
@@ -201,7 +218,8 @@ def main():  # noqa: C901
     for sample_key, sample_data in samples.items():
         process_name = sample_data["process_name"]
         seed_start, seed_end = sample_data["seed_range"]
-        gen_script = sample_data["gen_script"]
+        # dataset_only productions that convert existing files (MAIA) have no generator
+        gen_script = sample_data.get("gen_script")
         output_subdir = sample_data.get("output_subdir", process_name)
         events_per_job = sample_data.get("events_per_job", 100)
         pu_type = sample_data.get("pu_type", "nopu")
@@ -233,9 +251,15 @@ def main():  # noqa: C901
             root_file_proto = os.path.join(sample_gen_root_dir, f"reco_{process_name}_" + "${seed}.root")
             gen_base_dir = os.path.join(workspace_dir, "gen")
 
-        gen_cmd = f"bash {gen_script} {process_name} $seed {pu_type}"
+        if gen_script is None:
+            gen_cmd = f"(echo 'No generator is configured for {args.production}/{sample_key}; supply the ROOT files' >&2; exit 1)"
+        else:
+            gen_cmd = f"bash {gen_script} {process_name} $seed {pu_type}"
         if copy_step2:
             gen_cmd += " True"
+        if prod_type == "key4hep":
+            # Keep the runner's exit status while dropping framework DEBUG records.
+            gen_cmd = f"(set -o pipefail; {gen_cmd} 2>&1 | " r"sed -u -E '/^[^[:space:]]+[[:space:]]+(DEBUG|VERBOSE)[[:space:]]/d')"
         if args.ignore_failures:
             gen_cmd += " || echo 'WARNING: Generation failed'"
 
@@ -243,22 +267,57 @@ def main():  # noqa: C901
             f"export OUTDIR={gen_base_dir}/"
             + f" && export CONFIG_DIR={config_dir}"
             + (f" && export CMSSWDIR={cmssw_dir}" if cmssw_dir else "")
-            + f' && export WORKDIR="{scratch_root}/{process_name}_${{seed}}_${{SLURM_JOB_ID:-manual-$$}}"'
+            + f' && export WORKDIR="{scratch_root}/{args.production}_{process_name}_${{seed}}_${{SLURM_JOB_ID:-manual-$$}}"'
             + f" && export NEV={events_per_job}"
             + (f" && export PROGRESS_INTERVAL={progress_interval}" if progress_interval is not None else "")
         )
+        for name, value in prod_config.get("gen_environment", {}).items():
+            exports += f" && export {name}={shlex.quote(resolve_path(str(value), spec))}"
+        if prod_type == "key4hep":
+            compact_file = prod_config.get("compact_file")
+            if compact_file:
+                exports += f' && export CLD_COMPACT_FILE="{resolve_path(compact_file, spec)}"'
+            cms_energy = prod_config.get("cms_energy")
+            if cms_energy is not None:
+                exports += f" && export CLD_CMS_ENERGY={int(cms_energy)}"
+            pythia_card = prod_config.get("pythia_card")
+            if pythia_card:
+                exports += f' && export CLD_PYTHIA_CARD="{resolve_path(pythia_card, spec)}"'
 
+        validate_events = prod_config.get("validate_events", False)
+        root_check_setup = (
+            'source /cvmfs/sw.hsf.org/key4hep/setup.sh -r "${KEY4HEP_RELEASE:-${KEY4HEP_VERSION:-2026-04-08}}" && ' if prod_type == "key4hep" else ""
+        )
+        gen_event_check = (
+            f"({root_check_setup}python3 -c 'import ROOT,sys; f=ROOT.TFile.Open(sys.argv[1]); "
+            f'assert f and not f.IsZombie(), sys.argv[1]; t=f.Get("events"); '
+            f'assert t and t.GetEntries()=={events_per_job}, sys.argv[1]\' "{root_file_proto}")'
+            if validate_events
+            else ""
+        )
+        validate_key4hep = validate_events and prod_type == "key4hep"
+        stage_log_setup = ""
+        if prod_config.get("save_stage_logs", False):
+            log_root = shlex.quote(os.path.join(workspace_dir, "logs", process_name))
+            stage_log_setup = (
+                f'export LOGDIR={log_root}/"$seed/${{SLURM_JOB_ID:-manual-$$}}-${{SLURM_RESTART_COUNT:-0}}"\n'
+                '    mkdir -p -- "$LOGDIR"\n'
+                '    printf "Stage logs: %s\\n" "$LOGDIR"'
+            )
         gen_proto_content = f"""
 start_seed=$1
 for (( i=0; i<{CHUNK_SIZE}; i++ )); do
     seed=$((start_seed + i))
+    {exports if validate_key4hep else ""}
+    {stage_log_setup}
     if [ ! -f {root_file_proto} ]; then
         echo "Generating {root_file_proto}"
-        {exports}
+        {"" if validate_key4hep else exports}
         {gen_cmd}
     else
         echo "Skipping {root_file_proto}, already exists"
     fi
+    {gen_event_check}
 done
 """
         write_bash_script(gen_proto_path, gen_proto_content, project_root=project_root, tmpdir=tmpdir)
@@ -369,10 +428,10 @@ done
                     f"expand('{jobs_dir}/val/val_{sample_key}_{job_type}_{{seed}}.done', seed=range({seed_start}, {seed_end}, {CHUNK_SIZE}))"
                 )
 
-        if "post" in req_steps and (sample_key in tfds_mappings or sample_key in tfds_hit_mappings):
+        if "post" in req_steps and (sample_key in tfds_mappings or sample_key in tfds_full_mappings):
             step_data["post"]["targets"].append(f'"{jobs_dir}/post/post_{sample_key}_all.done"')
 
-            if args.allow_partial:
+            if allow_partial:
                 # Dynamically determine which chunks to post-process based on existing gen sentinels
                 post_input = (
                     f'lambda wildcards: expand("{jobs_dir}/post/post_{sample_key}_{{seed}}.done", '
@@ -383,9 +442,7 @@ done
             else:
                 post_input = f'expand("{jobs_dir}/post/post_{sample_key}_{{seed}}.done", seed=range({seed_start}, {seed_end}, {CHUNK_SIZE}))'
 
-            step_data["post"][
-                "rules"
-            ] += f"""
+            step_data["post"]["rules"] += f"""
 rule post_{sample_key}_all:
     input:
         {post_input}
@@ -397,9 +454,7 @@ rule post_{sample_key}_all:
 
     # Generic rules for per-chunk tasks
     if "gen" in req_steps:
-        step_data["gen"][
-            "rules"
-        ] += f"""
+        step_data["gen"]["rules"] += f"""
 rule gen:
     input:
         {", ".join(step_data["gen"]["targets"])}
@@ -409,10 +464,13 @@ rule gen:
         "touch {{output}}"
 
 rule gen_task:
+    threads: {gen_threads}
+    params:
+        workspace={workspace_dir!r}
     output:
         "{jobs_dir}/gen/gen_{{sample}}_{{seed}}.done"
     resources:
-        {get_resource_str(executor, mem_gen, cpu_partition, cpu_runtime, slurm_account=slurm_account, tmpdir=tmpdir)}
+        {get_resource_str(executor, mem_gen, cpu_partition, cpu_runtime, threads=gen_threads, slurm_account=slurm_account, tmpdir=tmpdir)}
     container:
         "{gen_container_img}"
     shell:
@@ -421,9 +479,7 @@ rule gen_task:
 
     if "val" in req_steps and prod_type == "cms":
         val_rule_input = f'\n    input:\n        "{jobs_dir}/gen/gen_{{sample}}_{{seed}}.done"' if "gen" in req_steps else ""
-        step_data["val"][
-            "rules"
-        ] += f"""
+        step_data["val"]["rules"] += f"""
 rule val:
     input:
         {", ".join(step_data["val"]["targets"])}
@@ -446,9 +502,7 @@ rule val_task:{val_rule_input}
 
     if "post" in req_steps:
         post_rule_input = f'\n    input:\n        "{jobs_dir}/gen/gen_{{sample}}_{{seed}}.done"' if "gen" in req_steps else ""
-        step_data["post"][
-            "rules"
-        ] += f"""
+        step_data["post"]["rules"] += f"""
 rule post:
     input:
         {", ".join(step_data["post"]["targets"])}
@@ -458,6 +512,8 @@ rule post:
         "touch {{output}}"
 
 rule post_task:{post_rule_input}
+    params:
+        workspace={workspace_dir!r}
     output:
         "{jobs_dir}/post/post_{{sample}}_{{seed}}.done"
     resources:
@@ -499,9 +555,7 @@ done
 """
                 write_bash_script(val_data_proto_path, val_data_proto_content, project_root=project_root, tmpdir=tmpdir)
 
-        step_data["val_data"][
-            "rules"
-        ] += f"""
+        step_data["val_data"]["rules"] += f"""
 rule val_data:
     input:
         {", ".join(step_data["val_data"]["targets"])}
@@ -526,11 +580,11 @@ rule val_data_task:
     # PART 2: TFDS Conversion
     # -------------------------------------------------------------------------
     tfds_sentinels = []
-    tfds_hit_sentinels = []
+    tfds_full_sentinels = []
 
     tfds_mappings_to_process = {
         "tfds": (prod_config.get("tfds_mapping", {}), tfds_sentinels),
-        "tfds_hit": (prod_config.get("tfds_hit_mapping", {}), tfds_hit_sentinels),
+        "tfds_full": (tfds_full_mappings, tfds_full_sentinels),
     }
 
     for step_name, (tfds_mappings, sentinels_list) in tfds_mappings_to_process.items():
@@ -547,7 +601,11 @@ rule val_data_task:
             output_subdir = sample_data.get("output_subdir", process_name)
 
             # Determine manual_dir for TFDS
-            if prod_type == "cms":
+            if step_name == "tfds_full":
+                # This builder consumes Parquet from one physics sample, rather than
+                # discovering process subdirectories under the production post root.
+                manual_dir = os.path.join(workspace_dir, "post", output_subdir)
+            elif prod_type == "cms":
                 # For CMS, data is in workspace/post/subdir/process
                 # TFDS builder expects workspace/post/subdir (containing process folder)
                 manual_dir = os.path.join(workspace_dir, "post", output_subdir)
@@ -561,8 +619,8 @@ rule val_data_task:
 
             cmd = f"""
 config_id=$1
-tfds_id={sample_key}_{step_name}_$config_id
-job_scratch_dir={scratch_root}/tfds_tmp/$tfds_id
+tfds_id={args.production}_{sample_key}_{step_name}_$config_id
+job_scratch_dir={scratch_root}/tfds_tmp/${{tfds_id}}_${{SLURM_JOB_ID:-manual-$$}}
 
 export PYTHONPATH=$(pwd):$PYTHONPATH
 export KERAS_BACKEND=torch
@@ -588,7 +646,7 @@ export TEMP=$job_scratch_dir
 export TMP=$job_scratch_dir
 tfds build {builder_path} --config $config_id --data_dir $job_scratch_dir --manual_dir {manual_dir} --overwrite
 echo "Copying from $job_scratch_dir to {tfds_root_dir}"
-cp -r $job_scratch_dir/* {tfds_root_dir}/
+python3 -c 'import shutil,sys; shutil.copytree(sys.argv[1], sys.argv[2], dirs_exist_ok=True)' "$job_scratch_dir" "{tfds_root_dir}"
 """
             write_bash_script(tfds_script_path, cmd, project_root=project_root, tmpdir=tmpdir)
 
@@ -602,10 +660,11 @@ cp -r $job_scratch_dir/* {tfds_root_dir}/
             if "post" in req_steps:
                 tfds_rule_input = f'\n    input:\n        "{jobs_dir}/post/post_{{sample}}_all.done"'
 
-            step_data[step_name][
-                "rules"
-            ] += f"""
+            tfds_versions = {key: value.get("version") for key, value in tfds_mappings.items()}
+            step_data[step_name]["rules"] += f"""
 rule {step_name}_task:{tfds_rule_input}
+    params:
+        workspace={workspace_dir!r}, versions={tfds_versions!r}
     output:
         "{jobs_dir}/{step_name}/{step_name}_{{sample}}_{step_name}_{{config}}.done"
     resources:
@@ -617,9 +676,7 @@ rule {step_name}_task:{tfds_rule_input}
 """
 
     if tfds_sentinels and "tfds" in req_steps:
-        step_data["tfds"][
-            "rules"
-        ] += f"""
+        step_data["tfds"]["rules"] += f"""
 rule tfds:
     input:
         {", ".join(tfds_sentinels)}
@@ -629,15 +686,13 @@ rule tfds:
         "touch {{output}}"
 """
 
-    if tfds_hit_sentinels and "tfds_hit" in req_steps:
-        step_data["tfds_hit"][
-            "rules"
-        ] += f"""
-rule tfds_hit:
+    if tfds_full_sentinels and "tfds_full" in req_steps:
+        step_data["tfds_full"]["rules"] += f"""
+rule tfds_full:
     input:
-        {", ".join(tfds_hit_sentinels)}
+        {", ".join(tfds_full_sentinels)}
     output:
-        "{jobs_dir}/tfds_hit/all.done"
+        "{jobs_dir}/tfds_full/all.done"
     shell:
         "touch {{output}}"
 """
@@ -682,8 +737,9 @@ nvidia-smi
             train_inputs = []
             model_dataset = model_spec.get("dataset", prod_config.get("type"))
             if "hits" in model_dataset:
-                if "tfds_hit" in req_steps:
-                    train_inputs.append(f'"{jobs_dir}/tfds_hit/all.done"')
+                # hit-input models read the general full datasets
+                if "tfds_full" in req_steps:
+                    train_inputs.append(f'"{jobs_dir}/tfds_full/all.done"')
             else:
                 if "tfds" in req_steps:
                     train_inputs.append(f'"{jobs_dir}/tfds/all.done"')
@@ -696,9 +752,7 @@ nvidia-smi
             rule_model_name = mname.replace("-", "_")
 
             step_data["train"]["targets"].append(f'"{train_sentinel}"')
-            step_data["train"][
-                "rules"
-            ] += f"""
+            step_data["train"]["rules"] += f"""
 rule train_{rule_model_name}:{train_rule_input}
     output:
         "{train_sentinel}"
@@ -743,6 +797,15 @@ rule train_{rule_model_name}:{train_rule_input}
     for step, data in step_data.items():
         if data["targets"] or data["rules"]:
             write_snakefile(f"{jobs_dir}/Snakefile_{step}", data["targets"], data["rules"], tmpdir=tmpdir)
+
+    # The combined graph allows any stage target to build its prerequisites.
+    # The stage-specific Snakefiles remain available for explicitly staged runs.
+    write_snakefile(
+        f"{jobs_dir}/Snakefile",
+        [target for data in step_data.values() for target in data["targets"]],
+        "".join(data["rules"] for data in step_data.values()),
+        tmpdir=tmpdir,
+    )
 
     print(f"Generated Snakemake workflow in {jobs_dir}")
 

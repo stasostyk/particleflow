@@ -36,6 +36,7 @@ models
 logs
 
 env
+/particleflow-laif-env/
 
 *.done
 
@@ -45,6 +46,7 @@ env
 
 pixi.lock
 uv.lock
+!envs/empireai-gh200/uv.lock
 
 baselines
 
@@ -64,12 +66,17 @@ build
 logs_slurm/
 
 # Local validation and analysis artifacts
+/reports/
 .chart-data-*/
 data/tfds_validation_cld_hits/
 local_test_data/
+data/empireai-smoke/
 tmp/
 experiments.tar
 experiments.tgz
 log_*.err
 *.log
 **/tensorboard/
+
+# Previously tracked study READMEs and event-display SVGs stay tracked.
+/notebooks/studies/**

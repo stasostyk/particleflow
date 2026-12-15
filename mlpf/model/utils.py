@@ -1,7 +1,9 @@
 import json
+import os
 import pickle as pkl
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
-import pandas as pd
 import torch
 import torch.utils.data
 from torch.optim.lr_scheduler import OneCycleLR, CosineAnnealingLR, ConstantLR
@@ -24,7 +26,8 @@ def unpack_target(y, model):
         if i >= 2:  # skip the cls and charge as they are defined above
             ret[feat] = y[..., i].to(dtype=torch.float32)
     ret["phi"] = torch.atan2(ret["sin_phi"], ret["cos_phi"])
-    ret["ispu"] = (ret["ispu"] == 1).to(dtype=torch.float32)
+    # ispu can be fractional (pileup share of a merged target's energy, ColliderML): label by majority
+    ret["ispu"] = (ret["ispu"] >= 0.5).to(dtype=torch.float32)
     # do some sanity checks
     # assert torch.all(ret["pt"] >= 0.0)  # pt
     # assert torch.all(torch.abs(ret["sin_phi"]) <= 1.0)  # sin_phi
@@ -115,8 +118,7 @@ def print_optimizer_stats(optimizer, stage):
                     print(f"    {key}: {value}")
 
 
-def load_checkpoint(checkpoint, model, optimizer, strict=True, start_step=0):
-    logging.info(f"Loading checkpoint with strict={strict}")
+def load_model_weights(checkpoint, model, strict=True):
     if isinstance(model, torch.nn.parallel.DistributedDataParallel):
         msg = model.module.load_state_dict(checkpoint["model_state_dict"], strict=strict)
     else:
@@ -126,6 +128,13 @@ def load_checkpoint(checkpoint, model, optimizer, strict=True, start_step=0):
         logging.warning(f"Missing keys in model state dict: {msg.missing_keys}")
     if len(msg.unexpected_keys) > 0:
         logging.warning(f"Unexpected keys in model state dict: {msg.unexpected_keys}")
+
+    return model
+
+
+def load_checkpoint(checkpoint, model, optimizer, strict=True, start_step=0):
+    logging.info(f"Loading checkpoint with strict={strict}")
+    model = load_model_weights(checkpoint, model, strict)
 
     if strict:
         print_optimizer_stats(optimizer, "Before loading optimizer state")
@@ -146,22 +155,28 @@ def save_checkpoint(checkpoint_path, model, optimizer=None, extra_state=None):
     if extra_state is None:
         extra_state = {}
     extra_state["rng_state"] = torch.get_rng_state()
-    torch.save(
-        {
-            "model_state_dict": get_model_state_dict(model),
-            "optimizer_state_dict": optimizer.state_dict() if optimizer else None,
-            "extra_state": extra_state,
-        },
-        checkpoint_path,
-    )
+    checkpoint_path = Path(checkpoint_path)
+    # Publish the checkpoint only once serialization has finished.
+    with TemporaryDirectory(dir=checkpoint_path.parent, prefix=".checkpoint-") as temporary_dir:
+        temporary_path = Path(temporary_dir) / checkpoint_path.name
+        torch.save(
+            {
+                "model_state_dict": get_model_state_dict(model),
+                "optimizer_state_dict": optimizer.state_dict() if optimizer else None,
+                "extra_state": extra_state,
+            },
+            temporary_path,
+        )
+        os.replace(temporary_path, checkpoint_path)
 
 
-def load_lr_schedule(lr_schedule, checkpoint, start_step=0):
-    """Loads the lr_schedule's state dict from checkpoint and sets the last_epoch to start_step"""
+def load_lr_schedule(lr_schedule, checkpoint):
+    """Loads the lr_schedule's state dict from checkpoint.
+
+    The state dict already holds last_epoch (the number of scheduler steps taken), so the resumed
+    schedule continues exactly where the saved one stopped."""
     if "lr_schedule_state_dict" in checkpoint["extra_state"].keys():
-        state_dict = checkpoint["extra_state"]["lr_schedule_state_dict"]
-        lr_schedule.load_state_dict(state_dict)
-        lr_schedule.last_epoch = start_step
+        lr_schedule.load_state_dict(checkpoint["extra_state"]["lr_schedule_state_dict"])
     else:
         raise KeyError("Couldn't find LR schedule state dict in checkpoint. extra_state contains: {}".format(checkpoint["extra_state"].keys()))
 
@@ -197,6 +212,8 @@ def get_lr_schedule(config: MLPFConfig, opt, num_steps, last_batch=-1):
 
 
 def count_parameters(model):
+    import pandas as pd
+
     column_names = ["Modules", "Trainable parameters", "Non-trainable parameters"]
     table = pd.DataFrame(columns=column_names)
     trainable_params = 0

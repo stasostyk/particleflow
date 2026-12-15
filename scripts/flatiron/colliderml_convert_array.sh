@@ -21,8 +21,10 @@ set -euo pipefail
 #   # e.g. --array=0-19 gives 20 tasks of 5 shards each, --array=0-99 gives 100 tasks of 1):
 #   sbatch --array=0-19 scripts/flatiron/colliderml_convert_array.sh 0 100
 #
-#   # same but for the pu200 sample (third arg is the pileup label, default pu0):
+#   # same but for the pu200 sample (third arg is the sample <process>_<pileup>; a bare
+#   # pu0/pu200 means ttbar_<pileup>; default pu0):
 #   sbatch --array=0-19 scripts/flatiron/colliderml_convert_array.sh 0 100 pu200
+#   sbatch --array=0-19 scripts/flatiron/colliderml_convert_array.sh 0 100 zee_pu200
 #
 #   # custom output dir (4th positional arg; --export=NONE means env vars don't propagate):
 #   sbatch --array=0-19 scripts/flatiron/colliderml_convert_array.sh 0 100 pu0 /path/to/outdir
@@ -34,11 +36,16 @@ set -euo pipefail
 # Default: shards 0 to 100, sample ttbar_pu0.
 #
 # Output:
-#   /mnt/ceph/users/ewulff/data/colliderml/mlpf_parquet/clustered/ttbar_${PU}/train-NN-of-01000.parquet
+#   /mnt/ceph/users/ewulff/data/colliderml/mlpf_parquet/clue/<sample>/train-NN-of-01000.parquet
 #   (or the 4th positional arg's directory)
 S0="${1:-0}"
 S1="${2:-100}"
-PU="${3:-pu0}"
+SAMPLE="${3:-pu0}"
+# a bare pileup label is the ttbar sample (the original usage); otherwise <process>_<pileup>
+case "${SAMPLE}" in
+  pu0|pu200) SAMPLE="ttbar_${SAMPLE}" ;;
+esac
+PU="${SAMPLE##*_}"
 # Optional 4th positional arg: output dir override. Jobs run with --export=NONE, so pass it
 # positionally; COLLIDERML_OUT_DIR below only helps direct/local runs.
 OUTDIR_ARG="${4:-}"
@@ -67,44 +74,29 @@ PYTHON=/mnt/home/ewulff/repositories/particleflow/.venv/bin/python
 export PYTHONPATH="/mnt/home/ewulff/repositories/particleflow"
 export KERAS_BACKEND=torch
 
-SAMPLE="ttbar_${PU}"
 SOURCE_DIR="/mnt/ceph/users/ewulff/data/colliderml/CERN__ColliderML-Release-1"
-# COLLIDERML_OUT_DIR overrides the output root (default: the production clustered dir);
+# COLLIDERML_OUT_DIR overrides the output root (default: the production CLUE dir);
 # the optional 4th positional arg wins over it.
-OUT_DIR="${OUTDIR_ARG:-${COLLIDERML_OUT_DIR:-/mnt/ceph/users/ewulff/data/colliderml/mlpf_parquet/clustered/${SAMPLE}}}"
+OUT_DIR="${OUTDIR_ARG:-${COLLIDERML_OUT_DIR:-/mnt/ceph/users/ewulff/data/colliderml/mlpf_parquet/clue/${SAMPLE}}}"
 mkdir -p "${OUT_DIR}"
 
-# Clustering settings per pileup (tuned 2026-10-05 via radii/merge sweeps on 10 ttbar_pu200
-# events from shards 0-1 plus 5 ttbar_pu0 events).
-# pu0: bfs_merge with merge_frac=0.25 (the tuned default; fragment merge recovers shower
-# tails and there is no pileup to bridge clusters).
-# pu200: any fragment merging cascades through the dense pileup-linked graph into
-# O(10^5)-hit / multi-TeV mega-clusters (~200k hits / 4.5 TeV largest with the pu0
-# settings; transitivity defeats even frozen-threshold/capped merges), so the merge is
-# switched off (bfs) and the link radii tightened to ECAL 16.25 mm (0.65x) / HCAL 36 mm
-# (0.4x): measured pu200 purity 0.20 -> 0.69 (E-weighted dominant-particle share) and the
-# largest cluster drops to ~500 hits / ~70 GeV.
-# ALGO / MERGE_FRAC / RADII_* are job-side defaults; to override them, edit this script
-# (or switch to args if that becomes common).
-if [ "${PU}" = "pu200" ]; then
-  ALGO="bfs"
-  MERGE_FRAC="0"
-  RADII_ECAL="16.25"
-  RADII_HCAL="36"
-else
-  ALGO="bfs_merge"
-  MERGE_FRAC="0.25"
-  RADII_ECAL="25"
-  RADII_HCAL="90"
-fi
+# Clustering: CLUE (mlpf/data/colliderml/clue.py) with the per-pileup preset of
+# clue.CLUE_PRESETS, as decided 2026-10-08:
+# pu0 = the CLUE defaults; pu200 = the "middle setting" (lower seed threshold, smaller
+# seed_dc/dm, weaker absorption: ~2.5x the default's clusters at pu200, halving the
+# allocator merges of hard-scatter targets at the cost of more split particles).
+# Until 2026-10-10 production used bfs_merge (pu0, merge-frac 0.25, radii 25/90 mm) and
+# bfs (pu200, merge-frac 0, radii 16.25/36 mm); that parquet is in mlpf_parquet/clustered/.
+case "${PU}" in
+  pu0|pu200) CLUE_PRESET="${PU}" ;;
+  *) echo "no CLUE preset for pileup label '${PU}' of sample ${SAMPLE} (known: pu0, pu200)" >&2; exit 2 ;;
+esac
 
 ${PYTHON} -m mlpf.data.colliderml.postprocessing \
     --input "${SOURCE_DIR}" \
     --sample "${SAMPLE}" \
     --outpath "${OUT_DIR}" \
     --shards "${S0}:${S1}" \
-    --algorithm "${ALGO}" \
-    --merge-frac "${MERGE_FRAC}" \
-    --radii-ecal "${RADII_ECAL}" \
-    --radii-hcal "${RADII_HCAL}"
+    --algorithm clue \
+    --clue-preset "${CLUE_PRESET}"
 echo "done"

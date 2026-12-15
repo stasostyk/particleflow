@@ -1,0 +1,191 @@
+"""
+Spec: Ensures 'restore_checkpoint' / 'restore_loader_states' (shared by training.py and distributed_ray.py) resume a run fully
+by default, and with weights_only load only the model weights. Key assertions: a full resume restores the step, optimizer, RNG
+and LR schedule; weights_only starts from step 1 with a fresh optimizer, LR schedule and RNG stream.
+"""
+
+import logging
+from types import SimpleNamespace
+
+import pytest
+import torch
+from torch.optim import AdamW
+
+from mlpf.conf import LRSchedule
+from mlpf.model.training import restore_checkpoint, restore_loader_states
+from mlpf.model.utils import get_lr_schedule, save_checkpoint
+
+TOTAL_STEPS = 100
+SAVED_STEP = 7
+
+
+def _config(**kwargs):
+    defaults = dict(lr_schedule=LRSchedule.COSINEDECAY, lr_schedule_config={}, relaxed_load=False, sampler_from_scratch=False)
+    ns = SimpleNamespace(**{**defaults, **kwargs})
+    if not hasattr(ns, "lr"):
+        ns.lr = 5e-4
+    return ns
+
+
+def _setup(lr):
+    model = torch.nn.Linear(4, 2)
+    optimizer = AdamW(model.parameters(), lr=lr)
+    lr_schedule = get_lr_schedule(_config(lr=lr), optimizer, TOTAL_STEPS)
+    return model, optimizer, lr_schedule
+
+
+class _Loader:
+    def __init__(self):
+        self.state = None
+
+    def load_state_dict(self, state):
+        self.state = state
+
+
+@pytest.fixture
+def checkpoint(tmp_path):
+    torch.manual_seed(0)
+    model, optimizer, lr_schedule = _setup(lr=1e-3)
+    for _ in range(SAVED_STEP):
+        model(torch.randn(3, 4)).sum().backward()
+        optimizer.step()
+        lr_schedule.step()
+    extra_state = {
+        "step": SAVED_STEP,
+        "lr_schedule_state_dict": lr_schedule.state_dict(),
+        "train_loader_state_dict": {"split": "train"},
+        "valid_loader_state_dict": {"split": "valid"},
+    }
+    path = tmp_path / "checkpoint.pth"
+    save_checkpoint(path, model, optimizer, extra_state)
+    return torch.load(path, weights_only=False), model
+
+
+def test_failed_checkpoint_write_preserves_previous_checkpoint(tmp_path, monkeypatch):
+    model = torch.nn.Linear(4, 2)
+    checkpoint = tmp_path / "checkpoint-10.pth"
+    save_checkpoint(checkpoint, model, extra_state={"step": 10})
+    previous = checkpoint.read_bytes()
+
+    def interrupted_save(state, path):
+        path.write_bytes(b"partial checkpoint")
+        raise OSError("interrupted write")
+
+    monkeypatch.setattr(torch, "save", interrupted_save)
+    with pytest.raises(OSError, match="interrupted write"):
+        save_checkpoint(checkpoint, model)
+    with pytest.raises(OSError, match="interrupted write"):
+        save_checkpoint(tmp_path / "checkpoint-20.pth", model)
+
+    assert list(tmp_path.iterdir()) == [checkpoint]
+    assert checkpoint.read_bytes() == previous
+
+
+def test_full_resume(checkpoint):
+    checkpoint, saved_model = checkpoint
+    model, optimizer, lr_schedule = _setup(lr=1e-3)
+    torch.manual_seed(123)
+
+    start_step = restore_checkpoint(checkpoint, model, optimizer, lr_schedule, _config())
+
+    assert start_step == SAVED_STEP + 1
+    torch.testing.assert_close(model.state_dict(), saved_model.state_dict())
+    assert len(optimizer.state) == len(list(model.parameters()))
+    assert lr_schedule.last_epoch == SAVED_STEP
+    assert optimizer.param_groups[0]["lr"] == checkpoint["optimizer_state_dict"]["param_groups"][0]["lr"]
+    torch.testing.assert_close(torch.get_rng_state(), checkpoint["extra_state"]["rng_state"])
+
+    loaders = {"train": _Loader(), "valid": _Loader()}
+    restore_loader_states(loaders, checkpoint, _config())
+    assert loaders["train"].state == {"split": "train"}
+    assert loaders["valid"].state == {"split": "valid"}
+
+    loaders = {"train": _Loader(), "valid": _Loader()}
+    restore_loader_states(loaders, checkpoint, _config(sampler_from_scratch=True))
+    assert loaders["train"].state is None and loaders["valid"].state is None
+
+
+def test_full_resume_keeps_checkpoint_lr(checkpoint, caplog):
+    """A resume continues the checkpoint's LR schedule and warns that a different config lr is ignored."""
+    checkpoint, _ = checkpoint
+    model, optimizer, lr_schedule = _setup(lr=5e-4)
+
+    with caplog.at_level(logging.WARNING, logger="mlpf"):
+        restore_checkpoint(checkpoint, model, optimizer, lr_schedule, _config())
+
+    assert lr_schedule.base_lrs == [1e-3]
+    assert any("ignoring config lr" in r.getMessage() for r in caplog.records)
+
+
+def test_weights_only(checkpoint):
+    checkpoint, saved_model = checkpoint
+    model, optimizer, lr_schedule = _setup(lr=5e-4)
+    torch.manual_seed(123)
+    rng_state = torch.get_rng_state()
+
+    start_step = restore_checkpoint(checkpoint, model, optimizer, lr_schedule, _config(), weights_only=True)
+
+    assert start_step == 1
+    torch.testing.assert_close(model.state_dict(), saved_model.state_dict())
+    assert len(optimizer.state) == 0
+    assert lr_schedule.last_epoch == 0
+    assert lr_schedule.base_lrs == [5e-4]
+    assert optimizer.param_groups[0]["lr"] == 5e-4
+    torch.testing.assert_close(torch.get_rng_state(), rng_state)
+
+
+def test_weights_only_checks_keys(checkpoint):
+    checkpoint, _ = checkpoint
+    model = torch.nn.Sequential(torch.nn.Linear(4, 2))
+    optimizer = AdamW(model.parameters(), lr=1e-3)
+    lr_schedule = get_lr_schedule(_config(lr=1e-3), optimizer, TOTAL_STEPS)
+    with pytest.raises(KeyError):
+        restore_checkpoint(checkpoint, model, optimizer, lr_schedule, _config(), weights_only=True)
+
+
+@pytest.mark.parametrize("reset", [False, True])
+@pytest.mark.parametrize("calibrated", [False, True], ids=["partial-calibration", "completed-calibration"])
+def test_weights_only_can_recalibrate_task_weights_for_new_data(reset, calibrated):
+    from mlpf.conf import TaskLossWeights
+    from mlpf.model.losses import make_task_loss_weighter
+
+    task_config = TaskLossWeights(calibration_steps=3, epsilon=1e-6, min_weight=0.2, max_weight=9)
+    source = torch.nn.Linear(4, 2)
+    source.task_loss_weighter = make_task_loss_weighter(task_config.model_dump())
+    source.task_loss_weighter.weights.fill_(7)
+    source.task_loss_weighter.loss_sums.fill_(11)
+    source.task_loss_weighter.calibration_count.fill_(2)
+    source.task_loss_weighter.calibration_observations.fill_(4)
+    source.task_loss_weighter.calibrated.fill_(calibrated)
+    checkpoint = {"model_state_dict": source.state_dict()}
+    original = {name: value.clone() for name, value in checkpoint["model_state_dict"].items()}
+    target = torch.nn.Linear(4, 2)
+    target.task_loss_weighter = make_task_loss_weighter(TaskLossWeights().model_dump())
+    fresh = make_task_loss_weighter(task_config.model_dump())
+    expected = fresh.state_dict() if reset else source.task_loss_weighter.state_dict()
+
+    step = restore_checkpoint(
+        checkpoint,
+        target,
+        None,
+        None,
+        _config(reset_task_loss_weights=reset, task_loss_weights=task_config),
+        weights_only=True,
+    )
+
+    assert step == 1
+    torch.testing.assert_close(target.weight, source.weight)
+    torch.testing.assert_close(target.bias, source.bias)
+    weighter = target.task_loss_weighter
+    torch.testing.assert_close(weighter.state_dict(), expected)
+    if reset:
+        for setting in task_config.model_dump():
+            assert getattr(weighter, setting) == getattr(fresh, setting)
+    torch.testing.assert_close(checkpoint["model_state_dict"], original)
+
+
+def test_full_resume_rejects_task_weight_reset(checkpoint):
+    checkpoint, _ = checkpoint
+    model, optimizer, schedule = _setup(lr=1e-3)
+    with pytest.raises(ValueError, match="requires load_weights_only"):
+        restore_checkpoint(checkpoint, model, optimizer, schedule, _config(reset_task_loss_weights=True))

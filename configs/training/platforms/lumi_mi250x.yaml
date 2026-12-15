@@ -1,16 +1,31 @@
 name: lumi_mi250x
 gpus: 8
-data_dir: /scratch/project_465001293/${USER}/tensorflow_datasets
+gpu_hardware: {backend: rocm, name_contains: MI250X, min_vram_gib: 60}
+# The LAIF wrapper activates the environment before launching the scenario.
+python_command: [python3]
+data_dir:
+  cld: /scratch/project_465001293/joosep/mlpf/cld/
+  clic: /scratch/project_465001293/joosep/mlpf/clic/
+  cms_run3: /scratch/project_465001293/joosep/mlpf/cms/2.8.0/
+  colliderml: /scratch/project_465001293/joosep/mlpf/colliderml/
+  idea: /scratch/project_465001293/joosep/mlpf/idea/
+  ild: /scratch/project_465001293/joosep/mlpf/ild/
 experiments_dir: /scratch/project_465001293/${USER}/particleflow/experiments
 environment:
+  MLPF_SHARING_STRATEGY: file_descriptor
   MIOPEN_USER_DB_PATH: /tmp/${USER}-${SLURM_JOB_ID}-miopen-cache
   MIOPEN_CUSTOM_CACHE_DIR: /tmp/${USER}-${SLURM_JOB_ID}-miopen-cache
   ROCM_PATH: /opt/rocm
   KERAS_BACKEND: torch
+  # Eight DDP ranks share the 32 requested CPU cores. Limit library thread
+  # pools so they do not each try to consume the full allocation.
+  OMP_NUM_THREADS: "4"
+  PYTHONUNBUFFERED: "1"
   NCCL_SOCKET_IFNAME: hsn
   NCCL_NET_GDR_LEVEL: "3"
 runtime_overrides:
-  compile: true
+  # LAIF PyTorch 2.10 cannot compile the dynamic hit-neighborhood grids.
+  compile: false
   dtype: bfloat16
   num_workers: 2
   prefetch_factor: 2
@@ -18,10 +33,21 @@ runtime_overrides:
 slurm:
   partition: standard-g
   account: project_465001293
-  time: "1-00:00:00"
+  # standard-g permits 48 hours. The scenario checkpoints every 1,000 steps,
+  # so an unfinished allocation can be resumed with --continue.
+  time: "2-00:00:00"
   nodes: 1
   tasks_per_node: 1
   cpus_per_task: 32
   gpu_request: gpus-per-task
-  memory: 450G
+  # Leave operating-system headroom on the 512 GB LUMI-G node.
+  memory: 480G
   no_requeue: true
+  # Jobs on fewer than eight GCDs (single-GPU track/cluster models) share a
+  # small-g node instead of holding a whole standard-g node. A LUMI-G node has
+  # 7 usable cores and about 60 GB of host memory per GCD.
+  partial_node:
+    partition: small-g
+    cpus_per_gpu: 7
+    memory: null
+    memory_per_gpu: 60G

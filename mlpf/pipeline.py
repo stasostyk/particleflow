@@ -38,6 +38,7 @@ class Command(Enum):
     TEST = "test"
     RAY_TRAIN = "ray-train"
     RAY_HPO = "ray-hpo"
+    LR_FIND = "lr-find"
 
 
 _config_help = None
@@ -117,9 +118,12 @@ def get_parser():
 
     parser.add_argument("--experiment-dir", type=str, help="The directory where to save the weights and configs. If None, create a new one.")
     parser.add_argument("--prefix", type=str, help="Prefix prepended to the experiment dir name")
-    parser.add_argument("--data-dir", type=str, help="Path to the `tensorflow_datasets/` directory")
+    parser.add_argument(
+        "--data-dir", action="append", help="Path to the `tensorflow_datasets/` directory, or SOURCE=PATH for each detector (repeat the option)"
+    )
     parser.add_argument("--experiments-dir", type=str, help="Base directory within which trainings are stored")
     parser.add_argument("--pipeline", action="store_true", help="Flag to indicate the script is running in a CI/CD pipeline")
+    parser.add_argument("--loglevel", choices=["debug", "info", "warning"], default="info", help="Log level, also of the per-rank train.log files")
 
     # --- Create subparsers for each command ---
     subparsers = parser.add_subparsers(dest="command", required=True, help="Available commands")
@@ -143,6 +147,15 @@ def get_parser():
     # --- 'test' command parser ---
     subparsers.add_parser(
         "test", parents=[common_parser], help="Run evaluation", formatter_class=argparse.RawDescriptionHelpFormatter, epilog=config_help
+    )
+
+    # --- 'lr-find' command parser ---
+    subparsers.add_parser(
+        "lr-find",
+        parents=[common_parser],
+        help="Run an LR range test (exponential lr ramp, settings under --lr_finder.*) instead of training",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=config_help,
     )
 
     # --- 'ray-train' command parser ---
@@ -183,7 +196,7 @@ def main():
     parser = get_parser()
     args, extra_args = parser.parse_known_args()
 
-    loglevel = logging.INFO
+    loglevel = getattr(logging, args.loglevel.upper())
     logging.basicConfig(level=loglevel)
 
     # --- Manually set action flags based on the command, for MLPFConfig.from_spec ---
@@ -198,8 +211,12 @@ def main():
         args.test = True
         args.hpo = None
         args.ray_train = False
-        loglevel = logging.INFO
-        logging.getLogger().setLevel(loglevel)
+    elif cmd == Command.LR_FIND:
+        args.train = True  # builds the training datasets, optimizer and logging of a training run
+        args.test = False
+        args.hpo = None
+        args.ray_train = False
+        args.lr_find = True
     elif cmd == Command.RAY_TRAIN:
         args.train = True
         args.test = True
@@ -215,17 +232,18 @@ def main():
 
     # Load Spec and Build Config using the new Pydantic-based system
     config_obj = MLPFConfig.from_spec(args.spec_file, args.model_name, args.production_name, args, extra_args)
-    config = config_obj.model_dump()
+    if config_obj.device_microbatch_policy is not None and cmd in (Command.RAY_TRAIN, Command.RAY_HPO):
+        raise ValueError("Device microbatch lookup is supported by the native train command")
+    if config_obj.gpu_requirement is not None and cmd in (Command.RAY_TRAIN, Command.RAY_HPO):
+        raise ValueError("Fixed execution-layout GPU checks are supported by the native train command")
+    if cmd == Command.TRAIN and config_obj.gpu_requirement is not None:
+        from mlpf.runtime_batching import DeviceMicrobatchError, validate_runtime_gpu_requirement
 
-    logging.getLogger().info("Final configuration (dot-notation):")
-    flat_config = config_obj.flatten_config()
-    for k in sorted(flat_config.keys()):
-        logging.getLogger().info(f"  --{k} {flat_config[k]}")
-
-    # --- Main logic based on sub-command ---
-    if cmd == Command.RAY_HPO:
-        run_hpo(config, args, loglevel=loglevel)
-    else:
+        try:
+            validate_runtime_gpu_requirement(config_obj.gpus, config_obj.gpu_requirement)
+        except DeviceMicrobatchError as error:
+            raise SystemExit(str(error)) from None
+    if cmd != Command.RAY_HPO:
         experiment_dir = args.experiment_dir
         if experiment_dir is None:
             # Use model_name and production_name for prefix if available
@@ -234,6 +252,24 @@ def main():
                 prefix=prefix,
                 experiments_dir=args.experiments_dir if args.experiments_dir else "experiments",
             )
+        if cmd == Command.TRAIN and config_obj.device_microbatch_policy is not None:
+            from mlpf.runtime_batching import DeviceMicrobatchError, apply_runtime_microbatch
+
+            try:
+                config_obj, decision = apply_runtime_microbatch(config_obj, experiment_dir)
+            except DeviceMicrobatchError as error:
+                raise SystemExit(str(error)) from None
+            logging.getLogger().info("Runtime microbatch layout: %s", decision)
+
+    config = config_obj.model_dump()
+    logging.getLogger().info("Final configuration (dot-notation):")
+    flat_config = config_obj.flatten_config()
+    for k in sorted(flat_config.keys()):
+        logging.getLogger().info(f"  --{k} {flat_config[k]}")
+
+    if cmd == Command.RAY_HPO:
+        run_hpo(config, args, loglevel=loglevel)
+    else:
 
         # Save config for later reference.
         config_filename = f"{cmd.value}-config.yaml"
@@ -247,7 +283,7 @@ def main():
 
         if cmd == Command.RAY_TRAIN:
             run_ray_training(config, args, experiment_dir, loglevel=loglevel)
-        elif cmd in [Command.TRAIN, Command.TEST]:
+        elif cmd in [Command.TRAIN, Command.TEST, Command.LR_FIND]:
             world_size = config_obj.gpus if config_obj.gpus > 0 else 1
             device_agnostic_run(config_obj, world_size, experiment_dir, loglevel=loglevel)
 

@@ -31,18 +31,18 @@ Key Functions:
 """
 
 import os
-import os.path as osp
 import random
 import time
 import logging
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import gc
+from contextlib import nullcontext
+from datetime import timedelta
 import tqdm
 import yaml
 import json
 import numpy as np
-from typing import Union
 import sys
 from packaging.version import Version
 
@@ -60,6 +60,7 @@ from mlpf.model.utils import (
     unpack_predictions,
     unpack_target,
     load_checkpoint,
+    load_model_weights,
     save_checkpoint,
     save_HPs,
     get_lr_schedule,
@@ -68,7 +69,6 @@ from mlpf.model.utils import (
 )
 from mlpf.model.monitoring import (
     log_step_to_tensorboard,
-    log_dataloader_to_tensorboard,
     log_open_files_to_tensorboard,
     log_gpu_utilization_to_tensorboard,
     log_gradients_to_tensorboard,
@@ -87,18 +87,32 @@ from mlpf.model.PFDataset import (
     set_worker_sharing_strategy,
 )
 from mlpf.model.losses import (
+    LOSS_TASKS,
     REGRESSION_FEATURES,
     make_task_loss_weighter,
     mlpf_loss,
     particle_loss,
 )
-from mlpf.model.set_losses import SetMatcherWeights, set_mlpf_loss
-from mlpf.model.validation_metrics import compute_validation_particle_metrics, validation_particle_collections
+from mlpf.model.set_losses import SetMatcherWeights, hungarian_match, set_mlpf_loss
+from mlpf.model.reconstruction_diagnostics import compute_hit_grouping_metrics
+from mlpf.model.validation_metrics import (
+    compute_set_slot_metrics,
+    compute_validation_particle_metrics,
+    empty_validation_particle_metrics,
+    validation_particle_collections,
+)
 from mlpf.utils import create_comet_experiment
-from mlpf.conf import INPUT_TYPE_LABELS, MLPFConfig, OutputMode, SOURCE_LABELS
+from mlpf.conf import INPUT_TYPE_LABELS, MLPFConfig, OutputMode, SOURCE_LABELS, dataset_for_sample
 from mlpf.jet_utils import get_jet_config
 
+from mlpf.model.benchmarking import active_benchmark, benchmark_phase, record_benchmark, record_phase
+from mlpf.model.accumulation import effective_batch_loss_scales, validate_accumulation_model
+
+# Instrument actual checkpoint writes, including Ray checkpoints.
+save_checkpoint = record_phase("checkpoint_save", artifact=True)(save_checkpoint)
+
 UNIT_REGRESSION_WEIGHTS = {feature: 1.0 for feature in REGRESSION_FEATURES}
+UNWEIGHTED_TOTAL = "Total_unweighted"
 JET_VALIDATION_METRICS = (
     "med",
     "iqr",
@@ -276,17 +290,90 @@ def _accumulate_domain_losses_and_stats(batch, ytarget, ypred, regression_weight
 
 def _finalize_diagnostics(accum, world_size):
     finalized = {}
-    for key, (value_sum, count_sum) in accum.items():
-        if world_size > 1:
-            torch.distributed.all_reduce(value_sum)
-            torch.distributed.all_reduce(count_sum)
+    if not accum:
+        return finalized
+    # Reduce all additive sums/counts together rather than issuing two
+    # collectives for each of the detailed reconstruction metrics.
+    keys = sorted(accum)
+    packed = torch.stack([torch.stack(accum[key]) for key in keys])
+    if world_size > 1:
+        torch.distributed.all_reduce(packed)
+    for key, (value_sum, count_sum) in zip(keys, packed.cpu()):
+        if key.endswith("samples"):
+            finalized[key] = value_sum.item()
+            continue
         if count_sum.item() <= 0:
             continue
         value = value_sum / count_sum
         if key.endswith("_residual_rms"):
             value = torch.sqrt(torch.clamp(value, min=0.0))
-        finalized[key] = value.cpu().item()
+        finalized[key] = value.item()
     return finalized
+
+
+def _add_unweighted_total(losses):
+    """Log-only plain sum of the rank-averaged raw task losses.
+
+    Unlike "Total", whose task weights are calibrated per run, this is a fixed scalarization
+    comparable across runs.
+    """
+    losses[UNWEIGHTED_TOTAL] = sum(losses[task] for task in LOSS_TASKS)
+
+
+class _GroupLossMeans:
+    """Per-dataset-group means of loss dicts: {group: {loss: mean}}, in the order of names, for the groups that added any."""
+
+    def __init__(self, names):
+        self.names = list(names)
+        self.reset()
+
+    def reset(self):
+        self.sums = {group: {} for group in self.names}
+        self.counts = dict.fromkeys(self.names, 0)
+
+    def add(self, group, losses):
+        """Adds the losses of one batch or step of group; skipped for None."""
+        if group is None:
+            return
+        self.counts[group] += 1
+        for name, value in losses.items():
+            self.sums[group][name] = self.sums[group].get(name, 0.0) + value
+
+    def means(self):
+        return {group: {name: value / self.counts[group] for name, value in self.sums[group].items()} for group in self.names if self.counts[group]}
+
+    def reduce(self, loss_names, rank, world_size):
+        """Sums over the ranks, as floats. One fixed-shape all_reduce, so the ranks cannot disagree on the keys even if a
+        group had no batch on some rank."""
+        device = rank if isinstance(rank, int) else "cpu"
+        # one row per group: its summed losses, then its count
+        packed = torch.zeros((len(self.names), len(loss_names) + 1), device=device, dtype=torch.float32)
+        for igroup, group in enumerate(self.names):
+            for iloss, name in enumerate(loss_names):
+                packed[igroup, iloss] = self.sums[group].get(name, 0.0)
+            packed[igroup, -1] = self.counts[group]
+        if world_size > 1:
+            torch.distributed.all_reduce(packed)
+        for group, (*sums, count) in zip(self.names, packed.tolist()):
+            self.sums[group], self.counts[group] = dict(zip(loss_names, sums)), int(count)
+
+
+def _last_group(loader):
+    """The group of the batch the loader yielded last; None unless it mixes several named groups."""
+    names = getattr(loader, "names", [])
+    return names[loader.last_loader_index] if len(names) > 1 else None
+
+
+def _validation_group_losses(group_losses, loss_names, rank, world_size):
+    """{"group/<group>/<loss>": batch average over all ranks}, with each group's unweighted total; only with several groups."""
+    if len(group_losses.names) < 2:
+        return {}
+    group_losses.reduce(loss_names, rank, world_size)
+    out = {}
+    for group, losses in group_losses.means().items():
+        _add_unweighted_total(losses)
+        out.update({f"group/{group}/{name}": value for name, value in losses.items()})
+    return out
 
 
 def _get_task_loss_weighter(model):
@@ -303,6 +390,23 @@ def _set_loss_kwargs(model_module, raw_predictions):
         "cardinality_loss_weight": config.cardinality_loss_weight,
         "auxiliary_predictions": auxiliary_predictions,
         "auxiliary_loss_weight": config.auxiliary_loss_weight,
+        "momentum_loss": config.momentum_loss,
+        "momentum_huber_delta": config.momentum_huber_delta,
+        "hit_grouping": raw_predictions.hit_grouping,
+        "hit_grouping_loss_weight": config.hit_grouping_loss_weight,
+        "hit_grouping_chunk_size": config.hit_grouping_chunk_size,
+        "hit_grouping_checkpointing": config.hit_grouping_checkpointing,
+        "hit_grouping_background_weight": config.hit_grouping_background_weight,
+        "hit_grouping_detector_balanced": config.hit_grouping_detector_balanced,
+        "hit_grouping_tracker_particle_balanced": config.hit_grouping_tracker_particle_balanced,
+        "hit_grouping_origins": config.hit_grouping_origins,
+        "hit_grouping_excluded_as": config.hit_grouping_excluded_as,
+        "tracker_overlap_loss_weight": config.tracker_overlap_loss_weight,
+        "tracker_geometry_loss_weight": config.tracker_geometry_loss_weight,
+        "tracker_curvature_loss_weight": config.tracker_curvature_loss_weight,
+        "tracker_loss_max_hits": config.tracker_loss_max_hits,
+        "tracker_group_magnetic_field": config.tracker_group_magnetic_field,
+        "event_consistency_loss_weight": config.event_consistency_loss_weight,
     }
 
 
@@ -319,6 +423,42 @@ def _log_validation_results_to_tensorboard(tensorboard_writer, validation_result
         else:
             tag = f"step/loss_{name}"
         tensorboard_writer.add_scalar(tag, value, step)
+
+
+def _split_group_losses(losses):
+    """Splits off the "group/<group>/<loss>" entries: (the other entries, {group: {loss: value}})."""
+    other, group_losses = {}, {}
+    for name, value in losses.items():
+        if name.startswith("group/"):
+            _, group, loss_name = name.split("/", 2)
+            group_losses.setdefault(group, {})[loss_name] = value
+        else:
+            other[name] = value
+    return other, group_losses
+
+
+def _log_group_losses_to_tensorboard(tensorboard_writer, group_losses, step):
+    """Per-dataset-group losses {group: {loss: value}} as group/<group>/loss_<loss>, the same tag in the train and valid
+    runs so that they overlay."""
+    for group, losses in group_losses.items():
+        for name, value in losses.items():
+            tensorboard_writer.add_scalar(f"group/{group}/loss_{name}", value, step)
+
+
+def _comet_group_metrics(group_losses, split):
+    """Per-dataset-group losses {group: {loss: value}} as Comet metrics <group>/<split>_loss_<loss>, one panel group per
+    dataset group."""
+    return {f"{group}/{split}_loss_{name}": value for group, losses in group_losses.items() for name, value in losses.items()}
+
+
+def _format_group_losses(group_losses):
+    return " | ".join(f"{group}: {losses[UNWEIGHTED_TOTAL]:.4f}" for group, losses in group_losses.items())
+
+
+def _log_validation_probe_results(values, step):
+    for name, value in sorted(values.items()):
+        if name.startswith("metrics/linear_probe/"):
+            _logger.info("VALIDATION_PROBE | Step=%s | %s=%.6g", step, name.removeprefix("metrics/"), value)
 
 
 def _format_compact_diagnostic(values, keys):
@@ -424,11 +564,12 @@ def _current_step_memory_summary(diagnostics):
     }
 
 
-def model_step(batch, model, loss_fn, regression_weights):
+def model_step(batch, model, loss_fn, regression_weights, *, loss_scales=None):
     _logger.debug(f"model_step X={batch.X.shape}")
-    ypred_raw = model(batch.X, batch.mask)
+    ypred_raw = model(batch.X, batch.mask, source_id=batch.source_id)
     ypred = unpack_predictions(ypred_raw)
     model_module = model.module if hasattr(model, "module") else model
+    normalization = {} if loss_scales is None else {"loss_scales": loss_scales}
     if model_module.output_mode == OutputMode.SET:
         ytarget = unpack_target(batch.ytarget_set, model_module)
         loss_opt, losses_detached, task_loss_diagnostics = set_mlpf_loss(
@@ -438,6 +579,7 @@ def model_step(batch, model, loss_fn, regression_weights):
             regression_weights,
             _get_task_loss_weighter(model),
             **_set_loss_kwargs(model_module, ypred_raw),
+            **normalization,
         )
     else:
         ytarget = unpack_target(batch.ytarget, model_module)
@@ -448,6 +590,7 @@ def model_step(batch, model, loss_fn, regression_weights):
             regression_weights,
             _get_task_loss_weighter(model),
             binary_focal_gamma=model_module.config.binary_classification_focal_gamma,
+            **normalization,
         )
     return loss_opt, losses_detached, task_loss_diagnostics, ypred_raw, ypred, ytarget
 
@@ -469,7 +612,7 @@ def optimizer_step(model, loss_opt, optimizer, lr_schedule, scaler):
 
 
 def train_step(
-    rank: Union[int, str],
+    rank: int | str,
     world_size: int,
     model: MLPF,
     optimizer,
@@ -478,14 +621,12 @@ def train_step(
     step: int,
     regression_weights,
     tensorboard_writer=None,
-    comet_experiment=None,
-    comet_step_freq=None,
     tensorboard_step_freq=100,
     checkpoint_dir="",
     device_type="cuda",
     dtype=torch.float32,
     scaler=None,
-    loader_state_dict={},
+    loader_stats=None,
 ):
     """Run one training step
 
@@ -498,8 +639,6 @@ def train_step(
         lr_schedule: Learning rate scheduler
         step: Current step number
         tensorboard_writer: TensorBoard writer object
-        comet_experiment: Comet.ml experiment object
-        comet_step_freq: How often to log to comet
         tensorboard_step_freq: How often to log to TensorBoard
         checkpoint_dir: Directory to save checkpoints
         device_type: 'cuda' or 'cpu'
@@ -546,7 +685,7 @@ def train_step(
     phase_start = time.perf_counter()
     with torch.autocast(device_type=device_type, dtype=dtype, enabled=device_type == "cuda"):
         _logger.debug(f"model_step X={batch.X.shape}")
-        ypred_raw = model(batch.X, batch.mask)
+        ypred_raw = model(batch.X, batch.mask, source_id=batch.source_id)
     phase_start = _record_phase_time_if_enabled(diagnostics.get("time", {}), "forward", phase_start, device_type, log_this_step)
     if log_this_step:
         _collect_step_memory(rank, "after_forward", diagnostics)
@@ -613,7 +752,8 @@ def train_step(
         log_open_files_to_tensorboard(tensorboard_writer, step)
         log_gpu_utilization_to_tensorboard(tensorboard_writer, step)
         log_step_to_tensorboard(batch, loss["Total"], lr_schedule, tensorboard_writer, step)
-        log_dataloader_to_tensorboard(loader_state_dict, tensorboard_writer, step)
+        if loader_stats:
+            log_diagnostics_to_tensorboard(tensorboard_writer, loader_stats, step, prefix="data")
         _log_batch_composition(batch, tensorboard_writer, step, "diagnostic/train_batch")
         log_gradients_to_tensorboard(model, tensorboard_writer, step)
         log_residuals_to_tensorboard(model, tensorboard_writer, step)
@@ -621,12 +761,6 @@ def train_step(
         phase_start = time.perf_counter()
         tensorboard_writer.flush()
         _record_phase_time(diagnostics["time"], "tensorboard_flush", phase_start, device_type)
-
-    if comet_experiment is not None and (step % comet_step_freq == 0):
-        phase_start = time.perf_counter()
-        comet_experiment.log_metrics(loss, prefix="train", step=step)
-        comet_experiment.log_metric("learning_rate", lr_schedule.get_last_lr(), step=step)
-        _record_phase_time(diagnostics["time"], "comet_logging", phase_start, device_type)
 
     # Average losses across steps
     num_steps = torch.tensor(1.0, device=rank, dtype=torch.float32)
@@ -643,6 +777,7 @@ def train_step(
             if log_this_step:
                 diagnostics["time"][f"loss_{loss_name}_all_reduce"] = time.perf_counter() - phase_start
         step_loss[loss_name] = step_loss[loss_name].cpu().item() / num_steps.cpu().item()
+    _add_unweighted_total(step_loss)
 
     if log_this_step:
         _collect_step_memory(rank, "train_step_end", diagnostics)
@@ -660,6 +795,49 @@ def train_step(
         log_diagnostics_to_tensorboard(tensorboard_writer, diagnostics, step, prefix="diagnostic/train_step")
 
     return step_loss, task_loss_diagnostics, diagnostics
+
+
+def train_accumulated_step(rank, world_size, model, optimizer, batches, lr_schedule, device_type, dtype, scaler):
+    """Run a globally normalized optimizer update with one live GPU microbatch."""
+    from contextlib import nullcontext
+
+    model.train()
+    module = model.module if hasattr(model, "module") else model
+    weighter = _get_task_loss_weighter(model)
+    scales = effective_batch_loss_scales(batches, module, rank, world_size)
+    optimizer.zero_grad(set_to_none=True)
+    totals = {}
+    for index, (host_batch, loss_scales) in enumerate(zip(batches, scales, strict=True)):
+        batch = host_batch.to(rank, non_blocking=True)
+        sync = model.no_sync() if world_size > 1 and index + 1 != len(batches) else nullcontext()
+        # The forward, not just backward, must be inside no_sync().
+        with sync:
+            with torch.autocast(device_type=device_type, dtype=dtype, enabled=device_type == "cuda"):
+                loss, terms, diagnostics = model_step(batch, model, mlpf_loss, UNIT_REGRESSION_WEIGHTS, loss_scales=loss_scales)[:3]
+            scaler.scale(loss).backward()
+        for name, value in terms.items():
+            totals[name] = totals.get(name, 0.0) + value
+        # In particular, model predictions can retain large per-hit outputs.
+        del batch, loss, terms
+
+    scale_before = scaler.get_scale()
+    scaler.step(optimizer)
+    scaler.update()
+    # An FP16 overflow can skip the optimizer update.
+    if scaler.get_scale() >= scale_before and lr_schedule and not isinstance(lr_schedule, torch.optim.lr_scheduler.ReduceLROnPlateau):
+        lr_schedule.step()
+
+    if weighter is not None:
+        weighter._record_calibration_losses(totals)
+    reduced = torch.stack(list(totals.values()))
+    if world_size > 1:
+        dist.all_reduce(reduced)
+        reduced /= world_size
+    losses = dict(zip(totals, reduced.tolist()))
+    _add_unweighted_total(losses)
+    if diagnostics is not None:
+        diagnostics["weighted_loss"] = {name: weight * losses[name] for name, weight in diagnostics["weight"].items()}
+    return losses, diagnostics, {"batch": {"events_per_gpu": sum(batch.X.shape[0] for batch in batches), "microbatches": len(batches)}}
 
 
 def compute_particle_quality_metrics(batch, ypred_particles, ytarget):
@@ -726,10 +904,11 @@ def compute_particle_quality_metrics(batch, ypred_particles, ytarget):
 
 
 def print_event_table(batch, ytarget, ypred_particles, config):
+    import numpy as np
     import pandas as pd
     from tabulate import tabulate
+
     from mlpf.conf import CLASS_LABELS
-    import numpy as np
 
     # We only print the first event in the batch (index 0)
     mask = batch.mask[0].bool().cpu()
@@ -812,8 +991,79 @@ def print_event_table(batch, ytarget, ypred_particles, config):
     print("==============================================\n")
 
 
+def _validation_event_count(loader):
+    """Count events without reading the dataset, including a partial last batch."""
+    if hasattr(loader, "data_loaders"):
+        return sum(_validation_event_count(part) for part in loader.data_loaders)
+    if isinstance(loader, (list, tuple)):
+        return sum(batch.X.shape[0] for batch in loader)
+    if loader.drop_last:
+        return len(loader) * loader.batch_size
+    return len(loader.sampler)
+
+
+def _particle_metric_event_indices(num_events, max_events, seed):
+    """One fixed-seed event per stratum; avoids aliasing with interleaved sample order.
+
+    None means all events. Uses a local RNG so validation does not change training randomness.
+    """
+    if max_events == 0 or num_events <= max_events:
+        return None
+    rng = random.Random(seed)
+    return {rng.randrange(i * num_events // max_events, (i + 1) * num_events // max_events) for i in range(max_events)}
+
+
+def _prepare_validation_particle_metrics(valid_loader, config, rank):
+    """Select reproducible validation events and initialize shared reduction keys."""
+    if not config.validation_particle_metrics:
+        return None, {}
+
+    num_events = _validation_event_count(valid_loader)
+    metric_event_indices = _particle_metric_event_indices(
+        num_events, config.validation_particle_metrics_max_events, config.seed + (rank if isinstance(rank, int) else 0)
+    )
+    matched_events = num_events if metric_event_indices is None else len(metric_event_indices)
+    _logger.info(f"Particle metrics on rank{rank}: sampling {matched_events}/{num_events} validation events")
+
+    groups = (config.valid_dataset or {}).get(config.dataset.value, {})
+    sample_names = sorted({sample for group in groups.values() for sample in group.samples})
+    # Every rank reduces the same keys, including samples with zero selected events on that rank.
+    particle_totals = {}
+    for sample in [None, *sample_names]:
+        particle_totals[sample] = empty_validation_particle_metrics(config.num_classes, detailed=config.validation_diagnostics_batches > 0)
+        particle_totals[sample]["event_samples"] = [0.0, 0.0]
+    return metric_event_indices, particle_totals
+
+
+def _accumulate_validation_particle_metrics(particle_totals, collections, metric_events, sample_names, num_classes, detailed):
+    events_by_sample = {}
+    for event in metric_events:
+        sample = sample_names[event] if sample_names is not None else None
+        events_by_sample.setdefault(sample, []).append(event)
+
+    targets, target_mask, predictions, prediction_mask = collections
+    for sample, events in events_by_sample.items():
+        metrics = compute_validation_particle_metrics(
+            {name: value[events] for name, value in targets.items()},
+            target_mask[events],
+            {name: value[events] for name, value in predictions.items()},
+            prediction_mask[events],
+            num_classes=num_classes,
+            detailed=detailed,
+        )
+        metrics["event_samples"] = (len(events), 0)
+        scopes = [particle_totals[None]]
+        if sample is not None and sample in particle_totals:
+            scopes.append(particle_totals[sample])
+        for totals in scopes:
+            for name, (total, count) in metrics.items():
+                totals[name][0] += total
+                totals[name][1] += count
+
+
+@record_phase("validation")
 def evaluate(
-    rank: Union[int, str],
+    rank: int | str,
     world_size: int,
     model: MLPF,
     valid_loader,
@@ -850,6 +1100,15 @@ def evaluate(
     model.eval()
     eval_loss = {}
     diagnostic_accum = {}
+    model_module = model.module if hasattr(model, "module") else model
+    probe = None
+    if config.validation_linear_probe and config.validation_diagnostics_batches > 0 and model_module.output_mode == OutputMode.SET:
+        from mlpf.model.validation_probes import ValidationCaloProbe
+
+        probe = ValidationCaloProbe(config.validation_linear_probe_max_events)
+    group_losses = _GroupLossMeans(getattr(valid_loader, "names", []))
+    metric_event_indices, particle_totals = _prepare_validation_particle_metrics(valid_loader, config, rank)
+    event_offset = 0
 
     # Only show progress bar on rank 0
     is_interactive = ((world_size <= 1) or (rank == 0)) and sys.stdout.isatty()
@@ -864,34 +1123,83 @@ def evaluate(
 
     for ival, batch in iterator:
         batch = batch.to(rank, non_blocking=True)
+        batch_size = batch.X.shape[0]
+        metric_events = (
+            list(range(batch_size)) if metric_event_indices is None else [i for i in range(batch_size) if event_offset + i in metric_event_indices]
+        )
+        event_offset += batch_size
 
         with torch.autocast(device_type=device_type, dtype=dtype, enabled=device_type == "cuda"):
             with torch.no_grad():
-                _, loss, _, ypred_raw, ypred, ytarget = model_step(
-                    batch,
-                    model,
-                    mlpf_loss,
-                    UNIT_REGRESSION_WEIGHTS,
-                )
+                capture_probe = probe is not None and ival < config.validation_diagnostics_batches and len(probe.events) < probe.max_events
+                with probe.capture(model_module, batch) if capture_probe else nullcontext():
+                    _, loss, _, ypred_raw, ypred, ytarget = model_step(
+                        batch,
+                        model,
+                        mlpf_loss,
+                        UNIT_REGRESSION_WEIGHTS,
+                    )
 
                 model_module = model.module if hasattr(model, "module") else model
-                ypred_particles = model_module.predict_particles(batch.X, batch.mask)
+                ypred_particles = model_module.predict_particles(batch.X, batch.mask, source_id=batch.source_id)
                 metric_collections = validation_particle_collections(
                     batch,
                     ypred_particles,
                     model_module.output_mode,
                 )
-                particle_metrics = compute_validation_particle_metrics(
-                    *metric_collections,
-                    num_classes=config.num_classes,
-                )
-                for metric_name, (metric_total, metric_count) in particle_metrics.items():
-                    _add_accumulator(
-                        diagnostic_accum,
-                        f"metrics/particle/{metric_name}",
-                        torch.as_tensor(metric_total, device=batch.X.device),
-                        count=metric_count,
+                if config.validation_particle_metrics and metric_events:
+                    _accumulate_validation_particle_metrics(
+                        particle_totals,
+                        metric_collections,
+                        metric_events,
+                        batch.sample_names,
+                        num_classes=config.num_classes,
+                        detailed=ival < config.validation_diagnostics_batches,
                     )
+
+                if model_module.output_mode == OutputMode.SET:
+                    if ypred_raw.tracker_group_fit_valid is not None and ival < config.validation_diagnostics_batches:
+                        fits = ypred_raw.tracker_group_fit_valid
+                        _add_accumulator(diagnostic_accum, "metrics/set_slot/tracker_fit_fraction", fits.sum(), count=fits.numel())
+                        _add_accumulator(diagnostic_accum, "metrics/set_slot/tracker_fits_per_event", fits.sum(), count=fits.shape[0])
+                    if ypred_raw.hit_grouping is not None and ival < config.validation_diagnostics_batches:
+                        matches = hungarian_match(
+                            ytarget,
+                            ypred,
+                            batch.target_mask,
+                            SetMatcherWeights(**model_module.config.set_decoder.matcher.model_dump()),
+                        )
+                        grouping_metrics = compute_hit_grouping_metrics(
+                            ypred_raw.hit_grouping,
+                            batch,
+                            matches,
+                            chunk_size=model_module.config.set_decoder.hit_grouping_chunk_size,
+                        )
+                        for metric_name, (metric_total, metric_count) in grouping_metrics.items():
+                            _add_accumulator(
+                                diagnostic_accum,
+                                f"metrics/hit_grouping/{metric_name}",
+                                torch.as_tensor(metric_total, device=batch.X.device),
+                                count=metric_count,
+                            )
+                    slot_fields = ("cls_binary", "cls_id_onehot", "pt", "eta", "sin_phi", "cos_phi", "energy")
+                    raw_slots = {name: ypred[name].detach().to(torch.float32) for name in slot_fields}
+                    raw_slots["pt"] = torch.exp(raw_slots["pt"].clamp(-20.0, 20.0))
+                    raw_slots["energy"] = torch.exp(raw_slots["energy"].clamp(-20.0, 20.0))
+                    raw_slots["cls_id"] = torch.argmax(raw_slots["cls_id_onehot"][..., 1:], dim=-1) + 1
+                    slot_metrics = compute_set_slot_metrics(
+                        metric_collections[0],
+                        metric_collections[1],
+                        raw_slots,
+                        model_module.config.set_decoder.presence_threshold,
+                    )
+                    for metric_name, (metric_total, metric_count) in slot_metrics.items():
+                        _add_accumulator(
+                            diagnostic_accum,
+                            f"metrics/set_slot/{metric_name}",
+                            torch.as_tensor(metric_total, device=batch.X.device),
+                            count=metric_count,
+                        )
 
                 if model_module.output_mode == OutputMode.ELEMENTWISE and ival == 0 and (rank == 0 or rank == "cpu"):
                     print_event_table(batch, ytarget, ypred_particles, config)
@@ -919,6 +1227,7 @@ def evaluate(
             if loss_name not in eval_loss:
                 eval_loss[loss_name] = 0.0
             eval_loss[loss_name] += loss[loss_name]
+        group_losses.add(_last_group(valid_loader), loss)
 
     # Average losses across steps
     num_steps = torch.tensor(float(len(valid_loader)), device=rank, dtype=torch.float32)
@@ -929,6 +1238,18 @@ def evaluate(
         if world_size > 1:
             torch.distributed.all_reduce(eval_loss[loss_name])
         eval_loss[loss_name] = eval_loss[loss_name].cpu().item() / num_steps.cpu().item()
+    eval_loss.update(_validation_group_losses(group_losses, sorted(eval_loss), rank, world_size))
+    _add_unweighted_total(eval_loss)
+
+    if probe is not None:
+        for name, (total, count) in probe.finalize().items():
+            _add_accumulator(diagnostic_accum, name, torch.as_tensor(total, device=rank), count=count)
+
+    for sample, totals in particle_totals.items():
+        prefix = "metrics/particle" if sample is None else f"metrics/sample/{sample}/particle"
+        sums, counts = torch.tensor(list(totals.values()), device=rank, dtype=torch.float32).unbind(dim=1)
+        for name, total, count in zip(totals, sums, counts):
+            diagnostic_accum[f"{prefix}/{name}"] = (total, count)
 
     eval_loss.update(_finalize_diagnostics(diagnostic_accum, world_size))
 
@@ -936,6 +1257,12 @@ def evaluate(
         dist.barrier()
 
     return eval_loss
+
+
+def get_train_epoch(train_loader):
+    """Fractional epoch: batches yielded by all train groups over the batches of one pass over all of them (the per-group
+    passes are logged as data/<group>/passes)."""
+    return sum(train_loader.batches) / len(train_loader)
 
 
 def _log_and_checkpoint_step(
@@ -957,14 +1284,21 @@ def _log_and_checkpoint_step(
     valid_sampler,
     num_patience,
     tensorboard_step_freq,
+    losses_train_group,
+    train_group,
 ):
-    """Helper function to log training information and save periodic checkpoints."""
+    """Helper function to log training information and save periodic checkpoints.
+
+    losses_train_group: per-train-group loss means since the last logging step (for TensorBoard).
+    train_group: the group of this step's batch, None with a single group (for Comet)."""
 
     log_this_step = step % tensorboard_step_freq == 0
+    epoch = get_train_epoch(train_loader)
 
     # Log training losses to TensorBoard and CometML on the main process
     if log_this_step and ((rank == 0) or (rank == "cpu")):
         log_start = time.perf_counter()
+        tensorboard_writer_train.add_scalar("step/epoch", epoch, step)
         # Log training losses
         for loss, value in losses_train.items():
             tensorboard_writer_train.add_scalar(f"step/loss_{loss}", value, step)
@@ -973,11 +1307,18 @@ def _log_and_checkpoint_step(
                 for task, value in diagnostic_values.items():
                     tensorboard_writer_train.add_scalar(f"step/task_{diagnostic_name}_{task}", value, step)
 
+        _log_group_losses_to_tensorboard(tensorboard_writer_train, losses_train_group, step)
         tensorboard_writer_train.add_scalar("diagnostic/log_and_checkpoint/time_tensorboard_logging", time.perf_counter() - log_start, step)
 
     if comet_experiment:
         comet_start = time.perf_counter()
-        comet_experiment.log_metrics(losses_train, prefix="step_train_loss", step=step)
+        metrics = {f"step_train_loss_{name}": value for name, value in losses_train.items()}
+        # a float metric, so that comet panels can use it as a custom x-axis (the epoch= argument of log_metrics only takes ints)
+        metrics["epoch"] = epoch
+        metrics["learning_rate"] = lr_schedule.get_last_lr()[0]
+        if train_group is not None:
+            metrics.update(_comet_group_metrics({train_group: losses_train}, "train"))
+        comet_experiment.log_metrics(metrics, step=step)
         if log_this_step and ((rank == 0) or (rank == "cpu")):
             tensorboard_writer_train.add_scalar("diagnostic/log_and_checkpoint/time_comet_logging", time.perf_counter() - comet_start, step)
 
@@ -994,7 +1335,7 @@ def _log_and_checkpoint_step(
             }
 
             checkpoint_path = (Path(checkpoint_dir) / f"checkpoint-{step:02d}.pth").resolve()
-            _logger.info("saving checkpoint {}".format(checkpoint_path))
+            _logger.info(f"saving checkpoint {checkpoint_path}")
             save_checkpoint(checkpoint_path, model, optimizer, extra_state)
             if log_this_step:
                 tensorboard_writer_train.add_scalar(
@@ -1005,7 +1346,7 @@ def _log_and_checkpoint_step(
             cleanup_start = time.perf_counter()
             checkpoints = sorted(Path(checkpoint_dir).glob("checkpoint-*.pth"), key=os.path.getmtime)
             for i in range(len(checkpoints) - num_patience):
-                _logger.info("removing old checkpoint {}".format(checkpoints[i]))
+                _logger.info(f"removing old checkpoint {checkpoints[i]}")
                 os.remove(checkpoints[i])
             if log_this_step:
                 tensorboard_writer_train.add_scalar(
@@ -1016,6 +1357,7 @@ def _log_and_checkpoint_step(
         tensorboard_writer_train.flush()
 
 
+@record_phase("validation_cycle")
 def _run_validation_cycle(
     rank,
     world_size,
@@ -1041,13 +1383,16 @@ def _run_validation_cycle(
     train_loader,
     valid_sampler,
     train_sampler,
+    losses_train_group,
 ):
-    """Run the validation, testing, and plotting cycle."""
+    """Run the validation, testing, and plotting cycle. losses_train_group goes to the step history."""
 
+    cycle_start = time.perf_counter()
     _logger.info(f"Running validation on rank{rank}")
     valid_loader.reset()
 
     # Run validation
+    validation_start = time.perf_counter()
     log_memory("evaluate_start", rank, tensorboard_writer_valid, step)
     losses_valid = evaluate(
         rank=rank,
@@ -1063,7 +1408,8 @@ def _run_validation_cycle(
         dtype=dtype,
     )
     log_memory("evaluate_end", rank, tensorboard_writer_valid, step)
-    valid_time = time.time() - train_time - t0_initial
+    losses_valid_combined, losses_valid_group = _split_group_losses(losses_valid)
+    valid_time = time.perf_counter() - validation_start
     total_time = time.time() - t0_initial
 
     # Update learning rate scheduler that depends on validation loss
@@ -1072,30 +1418,50 @@ def _run_validation_cycle(
 
     # Log validation metrics to CometML
     if comet_experiment:
-        comet_experiment.log_metrics(losses_valid, prefix="step_valid_loss", step=step)
-        comet_experiment.log_metric("learning_rate", lr_schedule.get_last_lr(), step=step)
+        metrics = {f"step_valid_loss_{name}": value for name, value in losses_valid_combined.items()}
+        comet_experiment.log_metrics({**metrics, **_comet_group_metrics(losses_valid_group, "valid")}, step=step)
+
+    # evaluate() reduces losses across ranks, so every worker must update its
+    # stopping state to leave the training loop at the same validation cycle.
+    improved = losses_valid["Total"] < best_val_loss
+    if improved:
+        best_val_loss = losses_valid["Total"]
+        stale_steps = 0
+    else:
+        stale_steps += 1
 
     # All subsequent actions are only done on the main process
     if (rank == 0) or (rank == "cpu"):
-        # Save the best model checkpoint if validation loss improves
-        if losses_valid["Total"] < best_val_loss:
-            best_val_loss = losses_valid["Total"]
-            stale_steps = 0
-        else:
-            stale_steps += 1
+        if improved:
+            # Keep this outside checkpoint-*.pth periodic retention.
+            save_checkpoint(
+                Path(checkpoint_dir) / "best.pth",
+                model,
+                optimizer,
+                {
+                    "step": step,
+                    "lr_schedule_state_dict": lr_schedule.state_dict() if lr_schedule is not None else None,
+                    "train_loader_state_dict": train_loader.state_dict(),
+                    "valid_loader_state_dict": valid_loader.state_dict(),
+                },
+            )
 
         # Log validation losses to TensorBoard
-        _log_validation_results_to_tensorboard(tensorboard_writer_valid, losses_valid, step)
+        _log_validation_results_to_tensorboard(tensorboard_writer_valid, losses_valid_combined, step)
+        _log_group_losses_to_tensorboard(tensorboard_writer_valid, losses_valid_group, step)
 
         # Save step statistics to a JSON file
         history_path = Path(outdir) / "history"
         history_path.mkdir(parents=True, exist_ok=True)
         stats = {
+            "epoch": get_train_epoch(train_loader),
             "train": losses_train,
+            "train_group": losses_train_group,
             "valid": losses_valid,
             "step_train_time": train_time,
             "step_valid_time": valid_time,
             "step_total_time": total_time,
+            "elapsed_training_loop_seconds": total_time,
         }
         with open(f"{history_path}/step_{step}.json", "w") as f:
             json.dump(stats, f)
@@ -1106,44 +1472,56 @@ def _run_validation_cycle(
         eta = steps_remaining * time_per_step / 60
 
         # Log a summary of the validation step
+        group_summary = f"Group Valid Loss Unweighted: {_format_group_losses(losses_valid_group)} | " if losses_valid_group else ""
         _logger.info(
             f"VALIDATION | Step={step}/{num_steps} | "
             f"Train Loss={losses_train['Total']:.4f} | "
             f"Valid Loss={losses_valid['Total']:.4f} | "
+            f"Train Loss Unweighted={losses_train[UNWEIGHTED_TOTAL]:.4f} | "
+            f"Valid Loss Unweighted={losses_valid[UNWEIGHTED_TOTAL]:.4f} | "
+            f"{group_summary}"
             f"Stale={stale_steps} | "
             f"ETA={eta:.1f}m"
         )
 
+        _log_validation_probe_results(losses_valid, step)
+
         tensorboard_writer_valid.flush()
 
-    # Run inference and plotting on test datasets for this step
-    testdir_name = f"_step_{step}"
-    log_memory("run_test_start", rank, tensorboard_writer_valid, step)
-    for sample in config.enabled_test_datasets:
-        run_test(rank, world_size, config, outdir, model, sample, testdir_name, dtype)
-    log_memory("run_test_end", rank, tensorboard_writer_valid, step)
-
     plot_metrics_sample = {}
-    if (rank == 0) or (rank == "cpu"):
-        log_memory("make_plots_start", rank, tensorboard_writer_valid, step)
+    testing_time = plotting_time = 0.0
+    if config.test_freq is None or step == num_steps or step % config.test_freq == 0:
+        testdir_name = f"_step_{step}"
+        testing_start = time.perf_counter()
+        log_memory("run_test_start", rank, tensorboard_writer_valid, step)
         for sample in config.enabled_test_datasets:
-            plot_metrics = make_plots(outdir, sample, config.dataset, testdir_name, config.ntest)
-            plot_metrics_sample[sample] = plot_metrics
-            # Log key jet metrics to TensorBoard and CometML
-            for k in JET_VALIDATION_METRICS:
-                metric_name = f"step/{sample}/jet_ratio/jet_ratio_target_to_pred_pt/{k}"
-                metric_value = plot_metrics["jet_ratio"]["jet_ratio_target_to_pred_pt"][k]
-                tensorboard_writer_valid.add_scalar(metric_name, metric_value, step)
-                if comet_experiment:
-                    comet_experiment.log_metric(metric_name, metric_value, step=step)
-                # Add jet metrics to the JSON log file
-                with open(f"{history_path}/step_{step}.json", "r+") as f:
-                    data = json.load(f)
-                    data.update({metric_name: metric_value})
-                    f.seek(0)
-                    json.dump(data, f)
-                    f.truncate()
-        log_memory("make_plots_end", rank, tensorboard_writer_valid, step)
+            run_test(rank, world_size, config, outdir, model, sample, testdir_name, dtype)
+        log_memory("run_test_end", rank, tensorboard_writer_valid, step)
+        testing_time = time.perf_counter() - testing_start
+
+        plotting_start = time.perf_counter()
+        if (rank == 0) or (rank == "cpu"):
+            log_memory("make_plots_start", rank, tensorboard_writer_valid, step)
+            for sample in config.enabled_test_datasets:
+                with benchmark_phase("plotting", sample=sample):
+                    plot_metrics = make_plots(outdir, sample, dataset_for_sample(sample, config.dataset), testdir_name, config.ntest)
+                plot_metrics_sample[sample] = plot_metrics
+                # Log key jet metrics to TensorBoard and CometML
+                for k in JET_VALIDATION_METRICS:
+                    metric_name = f"step/{sample}/jet_ratio/jet_ratio_target_to_pred_pt/{k}"
+                    metric_value = plot_metrics["jet_ratio"]["jet_ratio_target_to_pred_pt"][k]
+                    tensorboard_writer_valid.add_scalar(metric_name, metric_value, step)
+                    if comet_experiment:
+                        comet_experiment.log_metric(metric_name, metric_value, step=step)
+                    # Add jet metrics to the JSON log file
+                    with open(f"{history_path}/step_{step}.json", "r+") as f:
+                        data = json.load(f)
+                        data.update({metric_name: metric_value})
+                        f.seek(0)
+                        json.dump(data, f)
+                        f.truncate()
+            log_memory("make_plots_end", rank, tensorboard_writer_valid, step)
+        plotting_time = time.perf_counter() - plotting_start
 
     # Ray-specific reporting and checkpointing
     if use_ray:
@@ -1166,7 +1544,7 @@ def _run_validation_cycle(
                     "train_loader_state_dict": train_loader.state_dict(),
                     "valid_loader_state_dict": valid_loader.state_dict(),
                 }
-                for sample in plot_metrics_sample.keys():
+                for sample in plot_metrics_sample:
                     for metric in JET_VALIDATION_METRICS:
                         metric_name = f"step/{sample}/jet_ratio/jet_ratio_target_to_pred_pt/{metric}"
                         metrics[metric_name] = plot_metrics_sample[sample]["jet_ratio"]["jet_ratio_target_to_pred_pt"][metric]
@@ -1191,9 +1569,18 @@ def _run_validation_cycle(
     if device_type == "cuda":
         torch.cuda.empty_cache()
 
+    if (rank == 0) or (rank == "cpu"):
+        with open(f"{history_path}/step_{step}.json", "r+") as handle:
+            history = json.load(handle)
+            history.update(step_test_time=testing_time, step_plot_time=plotting_time, step_validation_cycle_time=time.perf_counter() - cycle_start)
+            handle.seek(0)
+            json.dump(history, handle)
+            handle.truncate()
+
     return best_val_loss, stale_steps
 
 
+@record_benchmark("training_loop")
 def train_all_steps(
     rank,
     world_size,
@@ -1212,7 +1599,6 @@ def train_all_steps(
     use_ray=False,
     checkpoint_freq=None,
     comet_experiment=None,
-    comet_step_freq=None,
     val_freq=None,
     checkpoint_dir: str = "",
     train_sampler=None,
@@ -1240,7 +1626,13 @@ def train_all_steps(
     stale_steps = 0
     best_val_loss = float("inf")
 
-    scaler = torch.amp.GradScaler()
+    microbatches_per_step = getattr(config, "gradient_accumulation_steps", 1)
+    accumulate = getattr(config, "normalize_effective_batch", False) or microbatches_per_step > 1
+    if accumulate:
+        validate_accumulation_model(model.module if hasattr(model, "module") else model)
+        scaler = torch.amp.GradScaler(enabled=device_type == "cuda" and dtype == torch.float16)
+    else:
+        scaler = torch.amp.GradScaler()
     _logger.info("Creating train_iterator")
     train_iterator = iter(train_loader)
     _logger.info("Created train_iterator")
@@ -1256,6 +1648,9 @@ def train_all_steps(
             desc=f"Training on rank={rank}",
         )
 
+    # per-train-group loss means since the last logging step
+    train_group_losses = _GroupLossMeans(train_loader.names)
+
     # loop over the dataset
     for step in iterator:
         log_this_step = step % config.tensorboard_step_freq == 0
@@ -1263,34 +1658,48 @@ def train_all_steps(
 
         # Get next training batch
         _logger.debug(f"Getting batch for step {step}")
-        batch = next(train_iterator)
+        batch = train_loader.next_update(microbatches_per_step) if accumulate else next(train_iterator)
         data_load_time = time.time() - step_start_time
-        _logger.debug(f"Got batch for step {step} rank={rank} batch={batch.X.shape}")
+        benchmark = active_benchmark()
+        benchmark_step = benchmark.begin_step(step, batch) if benchmark is not None else None
+        _logger.debug("Got training data for step %s rank=%s", step, rank)
 
         # Run a single training step
         model_forward_start = time.time()
         log_memory("train_step_start", rank, tensorboard_writer_train if log_this_step else None, step)
-        losses_train, task_loss_diagnostics, step_diagnostics = train_step(
-            rank=rank,
-            world_size=world_size,
-            model=model,
-            optimizer=optimizer,
-            batch=batch,
-            lr_schedule=lr_schedule,
-            step=step,
-            tensorboard_writer=tensorboard_writer_train,
-            comet_experiment=comet_experiment,
-            comet_step_freq=comet_step_freq,
-            tensorboard_step_freq=config.tensorboard_step_freq,
-            checkpoint_dir=checkpoint_dir,
-            device_type=device_type,
-            dtype=dtype,
-            scaler=scaler,
-            loader_state_dict=train_loader.state_dict()["loader_state_dict"],
-            regression_weights=UNIT_REGRESSION_WEIGHTS,
-        )
+        if accumulate:
+            losses_train, task_loss_diagnostics, step_diagnostics = train_accumulated_step(
+                rank, world_size, model, optimizer, batch, lr_schedule, device_type, dtype, scaler
+            )
+            if tensorboard_writer_train is not None and log_this_step:
+                tensorboard_writer_train.add_scalar("step/loss", losses_train["Total"], step)
+                log_diagnostics_to_tensorboard(tensorboard_writer_train, train_loader.stats(), step, prefix="data")
+                log_diagnostics_to_tensorboard(tensorboard_writer_train, step_diagnostics, step, prefix="diagnostic/train_step")
+        else:
+            losses_train, task_loss_diagnostics, step_diagnostics = train_step(
+                rank=rank,
+                world_size=world_size,
+                model=model,
+                optimizer=optimizer,
+                batch=batch,
+                lr_schedule=lr_schedule,
+                step=step,
+                tensorboard_writer=tensorboard_writer_train,
+                tensorboard_step_freq=config.tensorboard_step_freq,
+                checkpoint_dir=checkpoint_dir,
+                device_type=device_type,
+                dtype=dtype,
+                scaler=scaler,
+                loader_stats=train_loader.stats() if (log_this_step and tensorboard_writer_train is not None) else None,
+                regression_weights=UNIT_REGRESSION_WEIGHTS,
+            )
         log_memory("train_step_end", rank, tensorboard_writer_train if log_this_step else None, step)
         model_forward_time = time.time() - model_forward_start
+        train_group = _last_group(train_loader)
+        train_group_losses.add(train_group, losses_train)
+        losses_train_group = train_group_losses.means()
+        if log_this_step:
+            train_group_losses.reset()
         train_time = time.time() - step_start_time
 
         step_time_summary = step_diagnostics.get("time", {}) if step_diagnostics else {}
@@ -1305,15 +1714,20 @@ def train_all_steps(
             # Get the current learning rate, handling the case of multiple parameter groups
             current_lr = lr_schedule.get_last_lr()[0]
             train_loss_components = " | ".join(
-                f"{loss_name}: {loss_value:.4f}" for loss_name, loss_value in sorted(losses_train.items()) if loss_name != "Total"
+                f"{loss_name}: {loss_value:.4f}"
+                for loss_name, loss_value in sorted(losses_train.items())
+                if loss_name not in ("Total", UNWEIGHTED_TOTAL)
             )
             diagnostics = task_loss_diagnostics or {}
             task_weight_components = _format_task_diagnostic(diagnostics.get("weight", {}))
             task_weighted_loss_components = _format_task_diagnostic(diagnostics.get("weighted_loss", {}))
+            group_summary = f"Group Train Loss Unweighted (window mean): {_format_group_losses(losses_train_group)} | " if losses_train_group else ""
             _logger.info(
                 f"Step {step}/{num_steps} rank{rank} | "
                 f"Train Loss: {losses_train['Total']:.4f} | "
+                f"Train Loss Unweighted: {losses_train[UNWEIGHTED_TOTAL]:.4f} | "
                 f"Train Loss Components: {train_loss_components} | "
+                f"{group_summary}"
                 f"Task Weights: {task_weight_components} | "
                 f"Task Weighted Losses: {task_weighted_loss_components} | "
                 f"LR: {current_lr:.2e} | "
@@ -1324,11 +1738,15 @@ def train_all_steps(
             )
 
             # check smi status
-            log_smi(rank)
+            if active_benchmark() is None:
+                log_smi(rank)
 
         # Synchronize all processes at the end of the step
         if world_size > 1:
             dist.barrier()
+
+        if benchmark is not None:
+            benchmark.end_step(benchmark_step, data_load_time, step_diagnostics, losses_train)
 
         # Log training info and save periodic checkpoint immediately after training
         _log_and_checkpoint_step(
@@ -1350,9 +1768,11 @@ def train_all_steps(
             valid_sampler,
             config.patience,
             config.tensorboard_step_freq,
+            losses_train_group=losses_train_group,
+            train_group=train_group,
         )
 
-        # Run validation, testing, and plotting cycle at specified frequency, or at the last step
+        # Validate at the configured frequency and at the final step.
         if (step % val_freq == 0) or (step == num_steps):
             best_val_loss, stale_steps = _run_validation_cycle(
                 rank,
@@ -1379,12 +1799,13 @@ def train_all_steps(
                 train_loader,
                 valid_sampler,
                 train_sampler,
+                losses_train_group=losses_train_group,
             )
 
-        # Check for early stopping
-        if stale_steps > patience:
-            _logger.info(f"Stopping early due to stale steps: {stale_steps} > {patience}")
-            break
+            # Patience counts consecutive validation cycles without improvement.
+            if stale_steps > 0 and stale_steps >= patience:
+                _logger.info(f"Stopping early after {stale_steps} validation cycles without loss improvement (patience={patience})")
+                break
 
     # End of training loop
     _logger.info(f"Training completed. Total time on device {rank}: {(time.time() - t0_initial)/60:.3f}min")
@@ -1395,12 +1816,13 @@ def train_all_steps(
         tensorboard_writer_valid.close()
 
 
+@record_phase("testing")
 def run_test(rank, world_size, config: MLPFConfig, outdir, model, sample, testdir_name, dtype):
     batch_size = config.test_dataset[sample].batch_size * config.gpu_batch_multiplier
     version = config.test_dataset[sample].version
 
     split_configs = config.test_dataset[sample].splits
-    _logger.info("split_configs={}".format(split_configs))
+    _logger.info(f"split_configs={split_configs}")
 
     dataset = []
 
@@ -1413,7 +1835,7 @@ def run_test(rank, world_size, config: MLPFConfig, outdir, model, sample, testdi
 
     for split_config in split_configs_to_use:
         ds = PFDataset(
-            config.data_dir,
+            config.data_dir_for(sample),
             f"{sample}/{split_config}:{version}",
             "test",
             num_samples=ntest,
@@ -1421,6 +1843,7 @@ def run_test(rank, world_size, config: MLPFConfig, outdir, model, sample, testdi
             feature_dim=config.input_dim,
             max_open_readers=config.max_open_readers,
             build_target_set=config.model.output_mode == OutputMode.SET,
+            full_elements=config.full_elements,
         ).ds
         dataset.append(ds)
     ds = torch.utils.data.ConcatDataset(dataset)
@@ -1434,8 +1857,16 @@ def run_test(rank, world_size, config: MLPFConfig, outdir, model, sample, testdi
         sampler = torch.utils.data.SequentialSampler(ds)
 
     vals_for_test = ["X", "ytarget", "ytarget_pt_orig", "ytarget_e_orig", "ycand", "genjets", "targetjets"]
+    per_event_vals_for_test = ["genmet", "source_id"]
     if config.model.output_mode == OutputMode.SET:
         vals_for_test.append("ytarget_set")
+
+    # gen reference including pileup, where the dataset has one (ColliderML TFDS >= 1.4.0)
+    # (with num_samples, PFDataset wraps its TFDSDataSource in a Subset)
+    sources = [d.dataset if isinstance(d, torch.utils.data.Subset) else d for d in dataset]
+    if all("genjets_withpu" in source.ds.dataset_info.features.keys() for source in sources):
+        vals_for_test.append("genjets_withpu")
+        per_event_vals_for_test.append("genmet_withpu")
 
     # pythia branch was introduced for cms in version 2.8.0
     if sample.startswith("cms_") and version and Version(version) >= Version("2.8.0"):
@@ -1458,21 +1889,19 @@ def run_test(rank, world_size, config: MLPFConfig, outdir, model, sample, testdi
     test_loader = torch.utils.data.DataLoader(
         ds,
         batch_size=batch_size,
-        collate_fn=Collater(vals_for_test, ["genmet"]),
+        collate_fn=Collater(vals_for_test, per_event_vals_for_test),
         sampler=sampler,
         num_workers=config.num_workers,
         generator=test_loader_generator,
         **worker_kwargs,
     )
 
-    if not osp.isdir(f"{outdir}/preds{testdir_name}/{sample}"):
-        if (rank == 0) or (rank == "cpu"):
-            os.system(f"mkdir -p {outdir}/preds{testdir_name}/{sample}")
+    Path(outdir, f"preds{testdir_name}", sample).mkdir(parents=True, exist_ok=True)
 
     _logger.info(f"Running predictions on {sample}")
     torch.cuda.empty_cache()
 
-    jetdef, jet_ptcut, jet_match_dr = get_jet_config(config.dataset)
+    jetdef, jet_ptcut, jet_match_dr = get_jet_config(dataset_for_sample(sample, config.dataset))
 
     device_type = "cuda" if isinstance(rank, int) else "cpu"
     with torch.autocast(device_type=device_type, dtype=dtype, enabled=device_type == "cuda"):
@@ -1492,7 +1921,78 @@ def run_test(rank, world_size, config: MLPFConfig, outdir, model, sample, testdi
         dist.barrier()  # block until all workers finished executing run_predictions()
 
 
-def run(  # noqa: C901
+def restore_checkpoint(checkpoint, model, optimizer, lr_schedule, config: MLPFConfig, weights_only=False):
+    """Loads the model weights from checkpoint and, unless weights_only, the training state (optimizer, RNG, LR schedule).
+
+    Returns the step to start training from: the one after the checkpoint's, or 1 (as for a fresh run) if weights_only.
+    """
+    reset_task_weights = getattr(config, "reset_task_loss_weights", False)
+    if reset_task_weights and not weights_only:
+        raise ValueError("reset_task_loss_weights requires load_weights_only; a full resume must retain its calibration")
+    model_module = model.module if hasattr(model, "module") else model
+    model_state_dict = model_module.state_dict()
+    checkpoint_state_dict = checkpoint["model_state_dict"]
+    missing_keys, strict = [], True
+    for k in model_state_dict.keys():
+        shp0 = model_state_dict[k].shape
+        try:
+            shp1 = checkpoint_state_dict[k].shape
+        except KeyError:
+            missing_keys.append(k)
+            continue
+        if shp0 != shp1:
+            raise Exception(f"shape mismatch in {k}, {shp0}!={shp1}")
+
+    unexpected_keys = [key for key in checkpoint_state_dict if key not in model_state_dict]
+    obsolete_task_weight_keys = [key for key in unexpected_keys if key.startswith("task_loss_weighter.")]
+    if obsolete_task_weight_keys and len(obsolete_task_weight_keys) == len(unexpected_keys):
+        _logger.warning("Checkpoint contains obsolete learned task weights; recalibrating task weights", color="bold")
+        strict = False
+
+    if len(missing_keys) > 0:
+        _logger.warning(f"The following parameters are missing in the checkpoint file {missing_keys}", color="red")
+        missing_task_loss_weight_keys = [key for key in missing_keys if key.startswith("task_loss_weighter.")]
+        missing_non_task_loss_weight_keys = [key for key in missing_keys if not key.startswith("task_loss_weighter.")]
+        if missing_task_loss_weight_keys and not missing_non_task_loss_weight_keys:
+            _logger.warning("Task loss calibration state missing from checkpoint; starting calibration from scratch", color="bold")
+            strict = False
+        elif config.relaxed_load:
+            _logger.warning("Optimizer checkpoint will not be loaded", color="bold")
+            strict = False
+        else:
+            _logger.warning("Use option --relaxed-load if you insist to ignore the missing parameters")
+            raise KeyError
+
+    if weights_only:
+        load_model_weights(checkpoint, model, strict)
+        if reset_task_weights:
+            device = model_module.task_loss_weighter.weights.device
+            model_module.task_loss_weighter = make_task_loss_weighter(config.task_loss_weights.model_dump()).to(device)
+            _logger.info("Reset task loss weights for calibration on the fine-tuning data", color="bold")
+        _logger.info("Loaded only the model weights, starting training from step 1", color="bold")
+        return 1
+
+    start_step = checkpoint["extra_state"]["step"] + 1
+    _logger.info(f"Restoring training from step {start_step}")
+    ckpt_base_lrs = checkpoint["extra_state"].get("lr_schedule_state_dict", {}).get("base_lrs")
+    if ckpt_base_lrs is not None and list(ckpt_base_lrs) != [config.lr]:
+        _logger.warning(f"A resume continues the checkpoint's learning rate {ckpt_base_lrs[0]}, ignoring config lr {config.lr}", color="red")
+    load_lr_schedule(lr_schedule, checkpoint)
+    load_checkpoint(checkpoint, model, optimizer, strict)
+    return start_step
+
+
+def restore_loader_states(loaders, checkpoint, config: MLPFConfig):
+    """Restores the train and valid loader (sampler) states from checkpoint, unless config.sampler_from_scratch."""
+    if config.sampler_from_scratch:
+        return
+    for split in ("train", "valid"):
+        if f"{split}_loader_state_dict" in checkpoint["extra_state"]:
+            loaders[split].load_state_dict(checkpoint["extra_state"][f"{split}_loader_state_dict"])
+
+
+@record_benchmark("worker")
+def run(
     rank: int | str,
     world_size: int,
     config: MLPFConfig,
@@ -1512,7 +2012,7 @@ def run(  # noqa: C901
     _logger.info(f"Initializing model with seed={config.seed}; process seed={config.seed + rank_index}")
 
     dtype = getattr(torch, config.dtype)
-    _logger.info("configured dtype={} for autocast".format(dtype))
+    _logger.info(f"configured dtype={dtype} for autocast")
 
     if world_size > 1:
         os.environ["MASTER_ADDR"] = "localhost"
@@ -1525,6 +2025,7 @@ def run(  # noqa: C901
             "nccl",
             rank=int(rank),
             world_size=world_size,
+            timeout=timedelta(minutes=30),
             device_id=torch.device(rank),  # (nccl should be faster than gloo)
         )
 
@@ -1542,56 +2043,19 @@ def run(  # noqa: C901
     model.task_loss_weighter = make_task_loss_weighter(config.task_loss_weights.model_dump())
     _logger.info("Instantiated model")
 
-    _logger.info("Moving model to device rank={}".format(rank))
+    _logger.info(f"Moving model to device rank={rank}")
     model = model.to(torch.device(rank))
-    _logger.info("Moved model to device rank={}".format(rank))
+    _logger.info(f"Moved model to device rank={rank}")
 
     configure_model_trainable(model, config.model.trainable, True)
     optimizer = get_optimizer(model, config)
     lr_schedule = get_lr_schedule(config, optimizer, config.num_steps)
 
     if config.load:
-        checkpoint = torch.load(config.load, map_location=torch.device(rank))
-        start_step = checkpoint["extra_state"]["step"] + 1
-
-        model_state_dict = model.state_dict()
-        checkpoint_state_dict = checkpoint["model_state_dict"]
-        missing_keys, strict = [], True
-        for k in model_state_dict.keys():
-            shp0 = model_state_dict[k].shape
-            try:
-                shp1 = checkpoint_state_dict[k].shape
-            except KeyError:
-                missing_keys.append(k)
-                continue
-            if shp0 != shp1:
-                raise Exception("shape mismatch in {}, {}!={}".format(k, shp0, shp1))
-
-        unexpected_keys = [key for key in checkpoint_state_dict if key not in model_state_dict]
-        obsolete_task_weight_keys = [key for key in unexpected_keys if key.startswith("task_loss_weighter.")]
-        if obsolete_task_weight_keys and len(obsolete_task_weight_keys) == len(unexpected_keys):
-            _logger.warning("Checkpoint contains obsolete learned task weights; recalibrating task weights", color="bold")
-            strict = False
-
-        if len(missing_keys) > 0:
-            _logger.warning(f"The following parameters are missing in the checkpoint file {missing_keys}", color="red")
-            missing_task_loss_weight_keys = [key for key in missing_keys if key.startswith("task_loss_weighter.")]
-            missing_non_task_loss_weight_keys = [key for key in missing_keys if not key.startswith("task_loss_weighter.")]
-            if missing_task_loss_weight_keys and not missing_non_task_loss_weight_keys:
-                _logger.warning("Task loss calibration state missing from checkpoint; starting calibration from scratch", color="bold")
-                strict = False
-            elif config.relaxed_load:
-                _logger.warning("Optimizer checkpoint will not be loaded", color="bold")
-                strict = False
-            else:
-                _logger.warning("Use option --relaxed-load if you insist to ignore the missing parameters")
-                raise KeyError
-
-        _logger.info("Loaded model weights from {}".format(config.load), color="bold")
-        _logger.info(f"Restoring training from step {start_step}")
-
-        load_lr_schedule(lr_schedule, checkpoint, start_step=start_step)
-        model, optimizer = load_checkpoint(checkpoint, model, optimizer, strict)
+        with benchmark_phase("checkpoint_load", path=str(config.load), bytes=Path(config.load).stat().st_size):
+            checkpoint = torch.load(config.load, map_location=torch.device(rank))
+            start_step = restore_checkpoint(checkpoint, model, optimizer, lr_schedule, config, weights_only=config.load_weights_only)
+        _logger.info(f"Loaded model weights from {config.load}", color="bold")
 
     if config.compile:
         _logger.info("Compiling model")
@@ -1599,9 +2063,9 @@ def run(  # noqa: C901
 
     if world_size > 1:
         model = torch.nn.SyncBatchNorm.convert_sync_batchnorm(model)
-        _logger.info("Configured model for SyncBatchNorm rank={}".format(rank))
+        _logger.info(f"Configured model for SyncBatchNorm rank={rank}")
         model = torch.nn.parallel.DistributedDataParallel(model, device_ids=[rank])
-        _logger.info("Configured model for DistributedDataParallel rank={}".format(rank))
+        _logger.info(f"Configured model for DistributedDataParallel rank={rank}")
 
     seed_everything(config.seed + rank_index)
 
@@ -1616,7 +2080,7 @@ def run(  # noqa: C901
     if config.train:
         if (rank == 0) or (rank == "cpu"):
             save_HPs(config, model, outdir)  # save config and hyperparameters
-            _logger.info("Creating experiment dir {}".format(outdir))
+            _logger.info(f"Creating experiment dir {outdir}")
             _logger.info(f"Model directory {outdir}", color="bold")
 
         if config.comet:
@@ -1653,18 +2117,19 @@ def run(  # noqa: C901
         )
         _logger.info("Got dataloaders")
 
-        if config.load and checkpoint:
-            train_loader = loaders["train"]
-            valid_loader = loaders["valid"]
-            if not config.sampler_from_scratch:
-                if "train_loader_state_dict" in checkpoint["extra_state"]:
-                    train_loader.load_state_dict(checkpoint["extra_state"]["train_loader_state_dict"])
-                if "valid_loader_state_dict" in checkpoint["extra_state"]:
-                    valid_loader.load_state_dict(checkpoint["extra_state"]["valid_loader_state_dict"])
+        if config.load and not config.load_weights_only:
+            restore_loader_states(loaders, checkpoint, config)
 
         for split in loaders.keys():
-            _logger.info("loader split={} rank={} len={}".format(split, rank, len(loaders[split])))
+            _logger.info(f"loader split={split} rank={rank} len={len(loaders[split])}")
 
+    if config.train and config.lr_find:
+        from mlpf.model.lr_finder import (
+            lr_range_test,  # local import: lr_finder imports this module
+        )
+
+        lr_range_test(rank, world_size, model, optimizer, loaders["train"], config, outdir, dtype=dtype, comet_experiment=comet_experiment)
+    elif config.train:
         train_all_steps(
             rank,
             world_size,
@@ -1683,7 +2148,6 @@ def run(  # noqa: C901
             use_ray=False,
             checkpoint_freq=config.checkpoint_freq,
             comet_experiment=comet_experiment,
-            comet_step_freq=config.comet_step_freq,
             val_freq=config.val_freq,
             checkpoint_dir=str(checkpoint_dir),
             train_sampler=samplers["train"],
@@ -1698,7 +2162,7 @@ def run(  # noqa: C901
 
         if (rank == 0) or (rank == "cpu"):
             for sample in config.enabled_test_datasets:
-                make_plots(outdir, sample, config.dataset, testdir_name, config.ntest)
+                make_plots(outdir, sample, dataset_for_sample(sample, config.dataset), testdir_name, config.ntest)
 
     if world_size > 1:
         dist.barrier()
@@ -1707,7 +2171,9 @@ def run(  # noqa: C901
 
 # Run either single GPU or single-node multi-GPU using pytorch DDP
 def device_agnostic_run(config: MLPFConfig, world_size, outdir, loglevel: int = logging.INFO):
-    if config.train:
+    if config.lr_find:
+        logfile = f"{outdir}/lr_find.log"
+    elif config.train:
         logfile = f"{outdir}/train.log"
     else:
         logfile = f"{outdir}/test.log"

@@ -2,12 +2,15 @@
 Spec: Ensures the training dataloader state is correctly saved and restored via 'get_interleaved_dataloaders'. Mocks 'PFDataset' to isolate dataloader logic. Key assertions: Verifies that a 'restored' dataloader yields a sequence of data identical to an uninterrupted 'ground truth' run, even across epoch boundaries and partial batch exhaustion.
 """
 
+import copy
 import os
 import shutil
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 import torch
 import torch.optim as optim
 from tests.mock_data import MockDictDataset
@@ -16,6 +19,44 @@ from mlpf.model.PFDataset import get_interleaved_dataloaders
 from mlpf.model.utils import save_checkpoint, load_checkpoint
 from mlpf.model.mlpf import MLPF
 from mlpf.conf import MLPFConfig
+
+
+def test_train_fraction_selects_nested_events_from_each_configuration(monkeypatch):
+    def mock_dataset(data_dir, name, split, num_samples=None, **kwargs):
+        _, partition = name.split("/")
+        events = range(9) if partition == "1:1.0.0" else range(100, 115)
+        return SimpleNamespace(ds=events[:num_samples])
+
+    monkeypatch.setattr("mlpf.model.PFDataset.PFDataset", mock_dataset)
+    datasets = {"colliderml": {"physical": {"batch_size": 1, "samples": {"colliderml_ttbar_nopu_pf": {"version": "1.0.0", "splits": ["1", "2"]}}}}}
+    config = MLPFConfig.model_validate(
+        {
+            "dataset": "colliderml",
+            "data_dir": "/tmp/dummy_data",
+            "model": {"type": "attention", "attention": {"num_convs": 2}},
+            "conv_type": "attention",
+            "train_dataset": datasets,
+            "valid_dataset": datasets,
+            "nvalid": 8,
+            "num_workers": 0,
+            "sampler_mode": "interleaved-shards",
+        }
+    )
+
+    previous = [set(), set()]
+    for fraction, counts in ((0.25, [2, 3]), (0.5, [4, 7]), (0.75, [6, 11]), (1.0, [9, 15])):
+        config.train_fraction = fraction
+        loaders, _ = get_interleaved_dataloaders(1, "cpu", config, use_cuda=False, use_ray=False)
+        train = loaders["train"].data_loaders[0].dataset.datasets
+        valid = loaders["valid"].data_loaders[0].dataset.datasets
+        assert [len(shard) for shard in train] == counts
+        assert [list(shard) for shard in valid] == [list(range(4)), list(range(100, 104))]
+        selected = [set(shard) for shard in train]
+        assert all(smaller < larger for smaller, larger in zip(previous, selected, strict=True))
+        previous = selected
+        if fraction == 0.5:
+            distributed, _ = get_interleaved_dataloaders(2, 1, config, use_cuda=False, use_ray=False)
+            assert [set(shard) for shard in distributed["train"].data_loaders[0].dataset.datasets] == selected
 
 
 class TestDataloaderRestoration(unittest.TestCase):
@@ -77,7 +118,7 @@ class TestDataloaderRestoration(unittest.TestCase):
             shuffle_train=False,
         )
 
-        train_data_loader = loaders["train"].data_loader.data_loaders[0]
+        train_data_loader = loaders["train"].data_loaders[0]
         valid_loader = loaders["valid"]
         valid_data_loader = valid_loader.data_loaders[0]
 
@@ -85,6 +126,82 @@ class TestDataloaderRestoration(unittest.TestCase):
         self.assertFalse(valid_data_loader.drop_last)
         self.assertEqual(len(valid_loader), 1)
         self.assertEqual(next(iter(valid_loader)).X.shape[0], 13)
+
+    def _two_group_config(self, sampler_mode):
+        def group(batch_size, weight, sample):
+            return {"batch_size": batch_size, "weight": weight, "samples": {sample: {"version": "1.0.0", "splits": ["1"]}}}
+
+        return MLPFConfig.model_validate(
+            {
+                "dataset": "cms",
+                "data_dir": "/tmp/dummy_data",
+                "model": {"type": "attention", "attention": {"num_convs": 2}},
+                "conv_type": "attention",
+                "train_dataset": {"cms": {"big": group(2, 2.0, "sample_big"), "small": group(1, 1.0, "sample_small")}},
+                "valid_dataset": {"cms": {"big": group(2, None, "sample_big"), "small": group(1, None, "sample_small")}},
+                "num_workers": 0,
+                "sort_data": False,
+                "pad_to_multiple_elements": None,
+                "gpu_batch_multiplier": 1,
+                "sampler_mode": sampler_mode,
+            }
+        )
+
+    @staticmethod
+    def _fake_pfdataset(data_dir, name, split, **kwargs):
+        # sample_big: 48 events (values 0..47), sample_small: 40 events (values 1000..1039)
+        size, offset = (48, 0) if name.startswith("sample_big") else (40, 1000)
+        return SimpleNamespace(
+            ds=MockDictDataset(size=size, offset=offset, keys=("X", "ytarget", "genmet"), shapes=((1, 2), (1, 2), (1,)), sample_name=name)
+        )
+
+    def _check_multi_rank_resume(self, sampler_mode):
+        """Every rank resumes its own batch sequence from rank 0's saved loader state, as in DDP."""
+        world_size, n_steps, stop = 4, 30, 12
+        config = self._two_group_config(sampler_mode)
+
+        def train_loader(rank):
+            with patch("mlpf.model.PFDataset.PFDataset", side_effect=self._fake_pfdataset):
+                loaders, _ = get_interleaved_dataloaders(world_size, rank, config, use_cuda=False, use_ray=False)
+            return loaders["train"]
+
+        def take(loader, n):
+            return [next(loader).X[:, 0, 0].tolist() for _ in range(n)]
+
+        reference = {rank: take(train_loader(rank), n_steps) for rank in range(world_size)}
+        first = {rank: train_loader(rank) for rank in range(world_size)}
+        part1 = {rank: take(first[rank], stop) for rank in range(world_size)}
+        state = first[0].state_dict()  # only rank 0 writes the checkpoint
+        for rank in range(world_size):
+            self.assertEqual(first[rank].state_dict(), state)
+            resumed = train_loader(rank)
+            resumed.load_state_dict(state)
+            self.assertEqual(part1[rank] + take(resumed, n_steps - stop), reference[rank])
+
+        # all ranks draw the same group at every step (batch size 2 = big, 1 = small), 2:1 overall
+        sizes = [[len(b) for b in reference[rank]] for rank in range(world_size)]
+        self.assertTrue(all(s == sizes[0] for s in sizes))
+        self.assertEqual(sizes[0].count(2), 20)
+        # big has 6 batches per rank and epoch, so 20 steps cover 3+ epochs; ranks see disjoint events
+        first_epoch = [{v for b in reference[rank][:12] if len(b) == 2 for v in b} for rank in range(world_size)]
+        self.assertEqual(len(set().union(*first_epoch)), 48)
+
+    def test_multi_rank_resume_shard_consecutive(self):
+        self._check_multi_rank_resume("shard-consecutive")
+
+    def test_multi_rank_resume_interleaved_shards(self):
+        self._check_multi_rank_resume("interleaved-shards")
+
+    def test_validation_reports_group_names(self):
+        config = self._two_group_config("shard-consecutive")
+        with patch("mlpf.model.PFDataset.PFDataset", side_effect=self._fake_pfdataset):
+            loaders, _ = get_interleaved_dataloaders(1, 0, config, use_cuda=False, use_ray=False)
+        valid = loaders["valid"]
+        self.assertEqual(valid.names, ["big", "small"])
+        seen = set()
+        for batch in valid:
+            seen.add((valid.names[valid.last_loader_index], len(batch.X)))
+        self.assertEqual(seen, {("big", 2), ("small", 1)})
 
     @patch("mlpf.model.PFDataset.PFDataset")
     def test_restoration(self, MockPFDataset):
@@ -365,3 +482,71 @@ class TestDataloaderRestoration(unittest.TestCase):
         # instead of continuing from batch 3.
         self.assertTrue(torch.equal(run2_data[0], gt_data[0]))
         self.assertTrue(torch.equal(run2_data[1], gt_data[1]))
+
+
+def _mock_loader_config(MockPFDataset, size, **kwargs):
+    MockPFDataset.return_value.ds = MockDictDataset(size=size, keys=("X", "ytarget", "genmet"), shapes=((1, 2), (1, 2), (1,)))
+    split_config = {"cms": {"type1": {"batch_size": 2, "samples": {"sample1": {"version": "1.0.0", "splits": ["split1"]}}}}}
+    return MLPFConfig.model_validate(
+        {
+            "dataset": "cms",
+            "data_dir": "/tmp/dummy_data",
+            "model": {"type": "attention", "attention": {"num_convs": 2}},
+            "conv_type": "attention",
+            "train_dataset": split_config,
+            "valid_dataset": split_config,
+            **kwargs,
+        }
+    )
+
+
+@pytest.mark.parametrize("sampler_mode", ["shard-consecutive", "interleaved-shards"])
+@pytest.mark.parametrize("num_workers", [0, 2])
+@pytest.mark.parametrize("stop_at_batch", [3, 5, 7, 10])  # 5 batches per epoch: mid/end of epoch 0, mid/end of epoch 1
+@patch("mlpf.model.PFDataset.PFDataset")
+def test_shuffled_restoration_matches_uninterrupted(MockPFDataset, stop_at_batch, num_workers, sampler_mode):
+    """A shuffled train loader resumed after any batch, also mid-epoch or exactly at the end of a later epoch, yields
+    the same batches and epoch as the uninterrupted loader (as in run(): the state is restored into a fresh loader)."""
+    config = _mock_loader_config(MockPFDataset, 10, num_workers=num_workers, prefetch_factor=2, sampler_mode=sampler_mode)
+    num_batches = 18
+
+    def train_loader():
+        loaders, _ = get_interleaved_dataloaders(1, 0, config, use_cuda=False, use_ray=False)
+        return loaders["train"]
+
+    uninterrupted = train_loader()
+    gt_data = [next(uninterrupted).X.clone() for _ in range(num_batches)]
+
+    interrupted = train_loader()
+    data = [next(interrupted).X.clone() for _ in range(stop_at_batch)]
+    state = copy.deepcopy(interrupted.state_dict())
+
+    resumed = train_loader()
+    resumed.load_state_dict(state)
+    assert len(resumed) == len(uninterrupted) == 5
+    data += [next(resumed).X.clone() for _ in range(num_batches - stop_at_batch)]
+
+    assert not all(torch.equal(a, b) for a, b in zip(gt_data[0:5], gt_data[5:10]))  # the epochs are shuffled differently
+    for i, (batch, gt_batch) in enumerate(zip(data, gt_data)):
+        assert torch.equal(batch, gt_batch), f"batch {i} differs"
+    assert resumed.epochs == uninterrupted.epochs
+
+
+@pytest.mark.parametrize("size", [10, 11])  # full / partial last validation batch
+@patch("mlpf.model.PFDataset.PFDataset")
+def test_validation_loader_restored_after_a_validation_pass(MockPFDataset, size):
+    """Checkpoints are saved between validation passes, so they hold an exhausted valid loader state. The restored loader
+    reports and yields a full pass (its len() was 0, or raised ValueError with a partial last batch)."""
+    config = _mock_loader_config(MockPFDataset, size, num_workers=0)
+    loader = get_interleaved_dataloaders(1, 0, config, use_cuda=False, use_ray=False)[0]["valid"]
+    gt_data = [batch.X.clone() for batch in loader]
+    state = copy.deepcopy(loader.state_dict())
+    assert state["cur_index"] == len(gt_data)
+
+    restored = get_interleaved_dataloaders(1, 0, config, use_cuda=False, use_ray=False)[0]["valid"]
+    restored.load_state_dict(state)
+    assert len(restored) == len(gt_data)
+    assert len(restored.data_loaders[0]) == 0  # nothing left in the restored pass, even after a partial last batch
+    data = [batch.X.clone() for batch in restored]
+    assert len(data) == len(gt_data)
+    assert all(torch.equal(a, b) for a, b in zip(data, gt_data))

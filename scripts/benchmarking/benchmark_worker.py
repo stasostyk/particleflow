@@ -45,6 +45,10 @@ MIB = 1024 * 1024
 
 
 HEADS = {"id": 1, "momentum": 2, "pu": 3}
+# Set by build_model: True for OutputMode.SET models (one output row per decoder
+# slot, not per input element). Slot-wise errors are then raw, slot-aligned
+# differences; the permutation-invariant physics comparison is the real test.
+SET_OUTPUT = False
 MODES = ("e2e", "gpu_only")
 FULL_FP16 = False
 # MODES = ("gpu_only")
@@ -134,6 +138,12 @@ def build_model(config: Any, state: dict, variant: Variant, device: torch.device
         set_nested_attribute(cfg, key, value)
 
     model = MLPF(config=cfg).eval()
+    from mlpf.conf import OutputMode
+    global SET_OUTPUT
+    SET_OUTPUT = getattr(model, "output_mode", None) == OutputMode.SET
+    if SET_OUTPUT:
+        import set_decoder_attention
+        set_decoder_attention.install(spec.kernel_dtype if spec.backend is not None else None)
     training_only = {
         "task_loss_weighter.weights", "task_loss_weighter.loss_sums",
         "task_loss_weighter.calibration_count",
@@ -252,7 +262,7 @@ def validate_predictions_fp32(out, mask, variant_name):
             continue
         if tensor.is_floating_point() and tensor.dtype != torch.float32:
             raise TypeError(f"{variant_name}: model output {index} is {tensor.dtype}, not FP32")
-        if tuple(tensor.shape[:2]) != tuple(mask.shape):
+        if tuple(tensor.shape[:2]) != tuple(mask.shape) and not SET_OUTPUT:
             if index in HEADS.values():
                 raise ValueError(f"{variant_name}: output {index} event/sequence boundaries differ from input")
         if not torch.isfinite(tensor).all():
@@ -348,13 +358,21 @@ def forward(model: torch.nn.Module, variant: Variant, x: torch.Tensor,
     with attention_context(variant):
         out = (variant.forward_fn(model, x, mask) if variant.forward_fn is not None
                else model(x, mask))
+    if SET_OUTPUT and not isinstance(out, (tuple, list)) and hasattr(out, "predictions"):
+        out = tuple(out.predictions)  # ParticleSetDecoderOutput -> (bid, id, momentum, pu)
     if not isinstance(out, (tuple, list)) or len(out) < 4:
         raise TypeError("MLPF must return at least (bid, id, momentum, pu)")
     return tuple(out)
 
 
-def load_events(settings: dict[str, Any], feature_dim: int) -> list[torch.Tensor]:
+def load_events(settings: dict[str, Any], feature_dim: int, config: Any = None) -> list[torch.Tensor]:
     import tensorflow_datasets as tfds
+    full_elements = None
+    if config is not None and config.uses_full_datasets():
+        # General *_full datasets: build X exactly as training does (selected
+        # element kinds concatenated, column 0 = position in full_elements + 1).
+        from mlpf.model.full_view import materialize_full_example
+        full_elements = tuple(config.full_elements)
 
     source = tfds.builder(settings["dataset"], data_dir=settings["data_dir"]).as_data_source(
         split=settings["split"])
@@ -363,7 +381,10 @@ def load_events(settings: dict[str, Any], feature_dim: int) -> list[torch.Tensor
         raise ValueError(f"Only {len(source)} dataset events; requested {requested}")
     events = []
     for i in range(requested):
-        arr = np.asarray(source[i]["X"], dtype=np.float32)
+        example = source[i]
+        if full_elements is not None:
+            example = materialize_full_example(example, full_elements)
+        arr = np.asarray(example["X"], dtype=np.float32)
         if arr.ndim != 2 or arr.shape[1] != feature_dim or arr.shape[0] == 0:
             raise ValueError(f"Event {i}: expected (elements, {feature_dim}), got {arr.shape}")
         if not np.isfinite(arr).all():
@@ -437,13 +458,24 @@ def to_gpu(batch, device: torch.device, pinned: bool):
     return (x.to(device, non_blocking=pinned), mask.to(device, non_blocking=pinned))
 
 
+# Set by run_job for general-dataset (full-input) models: real event rows used
+# to fill synthetic shapes. Random features are far outside these models' input
+# domain (column 0 is the element-type code) and can overflow low-precision
+# kernels on inputs that never occur; shapes and masks stay synthetic.
+SYNTHETIC_ROWS = None
+
+
 def synthetic_batch(shape, variant: Variant, device: torch.device, lengths=None):
     b, seq_len, d = shape
     # Important: CUDA tensors transferred under inference_mode() have a
     # different dispatch-key set from tensors created outside inference_mode().
     # Mixing these was a cause of unnecessary torch.compile recompilation.
     with torch.inference_mode():
-        x = torch.randn((b, seq_len, d), dtype=torch.float32, device=device)
+        if SYNTHETIC_ROWS is not None and SYNTHETIC_ROWS.shape[1] == d:
+            reps = -(-b * seq_len // SYNTHETIC_ROWS.shape[0])
+            x = SYNTHETIC_ROWS.repeat(reps, 1)[: b * seq_len].reshape(b, seq_len, d).to(device)
+        else:
+            x = torch.randn((b, seq_len, d), dtype=torch.float32, device=device)
         mask = torch.zeros((b, seq_len), device=device, dtype=torch.bool)
         if lengths is None:
             lengths = [max(1, int(seq_len * (0.85 - 0.05 * (i % 3)))) for i in range(b)]
@@ -960,6 +992,10 @@ def extract_event_heads(out, batch_mask, j: int, event_id: int):
     heads = {}
     for head, idx in HEADS.items():
         tensor = out[idx]
+        if SET_OUTPUT and isinstance(tensor, torch.Tensor) and tensor.ndim >= 2:
+            # Every decoder slot is a candidate (no input-element mask applies).
+            heads[head] = tensor[j].detach().float().cpu().clone()
+            continue
         if (not isinstance(tensor, torch.Tensor) or tensor.ndim < 2 or
                 tuple(tensor.shape[:2]) != tuple(batch_mask.shape)):
             shape = getattr(tensor, "shape", None)
@@ -1126,7 +1162,10 @@ def run_job(job: dict[str, Any], variant_name: str, output: Path):
     print(f"[WORKER] {variant_name} | PID={os.getpid()} | {torch.cuda.get_device_name(device)}",
           flush=True)
     config, state, multiple = load_config_and_state(settings)
-    events = load_events(settings, config.input_dim)
+    events = load_events(settings, config.input_dim, config)
+    if config.uses_full_datasets():
+        global SYNTHETIC_ROWS
+        SYNTHETIC_ROWS = torch.cat(events[:8]).contiguous()
     input_fingerprint = event_fingerprint(events)
     from attention_backends import validate_backend
     backend_validation = ({"status": "skipped (FULL_FP16)"} if FULL_FP16 and variant.attention.backend is not None

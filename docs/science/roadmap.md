@@ -1,34 +1,29 @@
-# Roadmap
+# Limitations and development priorities
 
-This roadmap is a snapshot of public development work on 4 September 2026. Open issues and pull requests describe directions, not delivery commitments. Check the linked GitHub item for its current status.
+Use [Current capabilities](capabilities.md) for implemented workflows. This page collects remaining validation and research work for the v3.3.0 codebase; it is not a release history or a delivery schedule. Track active proposals in the [issue tracker](https://github.com/jpata/particleflow/issues).
 
-## Active integration work
+## Data and detector coverage
 
-- [IDEA end-to-end integration](https://github.com/jpata/particleflow/pull/495) extends detector coverage.
-- [Learned-query set prediction](https://github.com/jpata/particleflow/pull/497) explores a different way to construct output particles.
-- [Safer, resumable Hugging Face uploads](https://github.com/jpata/particleflow/pull/499) improves dataset publication.
+| Area | Current boundary | Follow-up work |
+|---|---|---|
+| Published data | The Hub provides configuration 1 of the CLD, CLIC, IDEA and ILD track/cluster recipe versions. CLD/CLIC hits 3.3.0 and ColliderML 1.5.0 are not yet published, and CMS and MAIA data not at all. | Publish the remaining recipe versions and the other CLD/CLIC configurations for full-corpus training. |
+| IDEA | Fitted GGTF/GenFit tracks with an oracle candidate reference. | Validate tracking quality, truth matching and reconstruction-level physics performance. |
+| ILD@FCC-ee | Experimental datasets with known forward-tracking and low-pT direction limitations. | Qualify the reconstruction for physics studies. |
+| MAIA | Conversion and local training exist, with failed validation gates and incomplete detector metadata. | Resolve data-quality and metadata limitations before expanding support. |
+| ColliderML | Clustered and hit workflows exist for ttbar; the other Release-1 samples and pileup-200 hits have builders but no training recipe. | Extend maintained recipes and detector-specific physics validation. |
 
-## Near-term correctness and validation
+Dataset versions and publication availability are maintained in the [catalog](../datasets/catalog.md).
 
-- [Batch and microbatch semantics](https://github.com/jpata/particleflow/issues/498) aims to make training configuration easier to compare across scenarios.
-- [Target ownership for descendant tracks](https://github.com/jpata/particleflow/issues/496) addresses training-target semantics.
-- [Simulation-aware evaluation](https://github.com/jpata/particleflow/issues/370) tracks improvements to jet and target comparisons.
-- [CMS pileup labels](https://github.com/jpata/particleflow/issues/368) and [CMS ECAL cluster shapes](https://github.com/jpata/particleflow/issues/307) track missing detector information.
-- [Single-particle monitoring](https://github.com/jpata/particleflow/issues/357) and [outlier studies](https://github.com/jpata/particleflow/issues/327) improve diagnosis of reconstruction failures.
+## Models and physics validation
 
-## Longer-term research directions
+Raw-hit particle-set models, tracker readout, grouping losses, and sparse/sectorized decoding remain research workflows. Priorities are closing the track/cluster performance gap, measuring scaling on full events, and comparing options with matched datasets, training exposure, and metric definitions. The [CLD study](../studies/cld_hit_results.md) records the evidence behind the current research preset.
 
-- [Common cross-detector datasets](https://github.com/jpata/particleflow/issues/443)
-- [Linear attention](https://github.com/jpata/particleflow/issues/435)
-- [State-space models](https://github.com/jpata/particleflow/issues/281)
-- [Set-conditional generation](https://github.com/jpata/particleflow/issues/247)
-- [Interactive public model inference](https://github.com/jpata/particleflow/issues/241)
+Joint training across detectors and fine-tuning to new geometries (IDEA, CLD granularity scans) have scenarios but no published results yet.
 
-## Documentation delivery
+Cross-detector target definitions, descendant-track ownership, pileup labeling, single-particle monitoring, and outlier studies need detector-specific validation. Additional model families and generative reconstruction remain research directions; an experimental decoder does not establish a complete generative workflow.
 
-The detailed documentation work is tracked in [issue #500](https://github.com/jpata/particleflow/issues/500). The intended order is:
+## Deployment and accelerator qualification
 
-1. Establish the site, onboarding, physics overview, capabilities, publications, and roadmap.
-2. Document dataset download, generation, detector-specific processing, and data validation.
-3. Document training, fine-tuning, distributed execution, physics validation, and ONNX validation.
-4. Add generated reference material, troubleshooting, CI checks, and maintenance guidance.
+Elementwise attention and HEPTv2 exports have numerical and padding regression coverage. The standalone Key4HEP evaluator does not yet support input-normalized checkpoints, which now include the release checkpoints. Remaining work includes a particle-set export contract, broader checkpoint and hardware qualification, and validated reduced-precision operating points. Optimized FP16 attention does not meet the retained trained-checkpoint FP32 tolerance. AMD results depend on the exact provider/compiler stack, and dynamic graphs can need CPU shape operations. See [Export qualification](../validation/export-evidence.md).
+
+Single-node DDP and site-specific scenario submission are implemented. Multi-site throughput, microbatch sizing, memory use, and data exposure need measurement for each detector/model combination. Ray workflows require cluster-specific setup. CPU CI does not establish accelerator or distributed performance.

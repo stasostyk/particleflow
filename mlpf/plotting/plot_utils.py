@@ -85,7 +85,11 @@ CLASS_LABELS = {
     "clic": CLASS_LABELS_CLIC,
     "cld": CLASS_LABELS_CLIC,
     "idea": CLASS_LABELS_CLIC,
+    "idea_hits": CLASS_LABELS_CLIC,
+    "ild": CLASS_LABELS_CLIC,
+    "ild_hits": CLASS_LABELS_CLIC,
     "maia": CLASS_LABELS_CLIC,
+    "maia_hits": CLASS_LABELS_CLIC,
     "colliderml": CLASS_LABELS_CLIC,
     "colliderml_hits": CLASS_LABELS_CLIC,
 }
@@ -116,6 +120,10 @@ labels = {
 }
 
 
+# legend label of each gen jet reference
+REFERENCE_LABELS = {"gen": "Truth", "gen_withpu": "Truth incl. PU"}
+
+
 def get_class_names(sample_name):
     if sample_name.startswith("clic_"):
         return CLASS_NAMES_CLIC
@@ -133,22 +141,27 @@ def get_class_names(sample_name):
 
 # overline results in misalignment
 EVALUATION_DATASET_NAMES = {
-    "idea_edm_qq_pf": r"$e^+e^- \rightarrow \mathrm{q}\bar{\mathrm{q}}$ (proxy tracks)",
-    "idea_edm_ttbar_pf": r"$e^+e^- \rightarrow \mathrm{t}\bar{\mathrm{t}}$ (proxy tracks)",
-    "idea_edm_ww_fullhad_pf": r"$e^+e^- \rightarrow WW \rightarrow \mathrm{hadrons}$ (proxy tracks)",
+    "idea_edm_qq_pf": r"$e^+e^- \rightarrow \mathrm{q}\bar{\mathrm{q}}$",
+    "idea_edm_ttbar_pf": r"$e^+e^- \rightarrow \mathrm{t}\bar{\mathrm{t}}$",
+    "idea_edm_ww_fullhad_pf": r"$e^+e^- \rightarrow WW \rightarrow \mathrm{hadrons}$",
+    "idea_edm_z_qq_pf": r"$e^+e^- \rightarrow Z \rightarrow \mathrm{q}\bar{\mathrm{q}}$",
+    "idea_edm_z_tautau_pf": r"$e^+e^- \rightarrow Z \rightarrow \tau^+\tau^-$",
     "cld_edm_ttbar_pf": r"$e^+e^- \rightarrow \mathrm{t}\bar{\mathrm{t}}$",
+    "cld_edm_z_qq_pf": r"$e^+e^- \rightarrow Z \rightarrow \mathrm{q}\bar{\mathrm{q}}$",
+    "cld_edm_z_tautau_pf": r"$e^+e^- \rightarrow Z \rightarrow \tau^+\tau^-$",
     "cld_edm_qq_pf": r"$e^+e^- \rightarrow \mathrm{q}\bar{\mathrm{q}}$",
     "cld_edm_ww_fullhad_pf": r"$e^+e^- \rightarrow WW \rightarrow \mathrm{hadrons}$",
-    "cld_edm_ttbar_hits": r"$e^+e^- \rightarrow \mathrm{t}\bar{\mathrm{t}}$",
-    "cld_edm_qq_hits": r"$e^+e^- \rightarrow \mathrm{t}\bar{\mathrm{t}}$",
-    "cld_edm_ww_fullhad_hits": r"$e^+e^- \rightarrow \mathrm{t}\bar{\mathrm{t}}$",
     "clic_edm_ttbar_pf": r"$e^+e^- \rightarrow \mathrm{t}\bar{\mathrm{t}}$",
-    "clic_edm_ttbar_hits": r"$e^+e^- \rightarrow \mathrm{t}\bar{\mathrm{t}}$",
     "clic_edm_qq_pf": r"$e^+e^- \rightarrow \gamma/\mathrm{Z}^* \rightarrow \mathrm{hadrons}$",
-    "clic_edm_qq_hits": r"$e^+e^- \rightarrow \gamma/\mathrm{Z}^* \rightarrow \mathrm{hadrons}$",
     "clic_edm_ww_fullhad_pf": r"$e^+e^- \rightarrow WW \rightarrow \mathrm{hadrons}$",
-    "clic_edm_ww_fullhad_hits": r"$e^+e^- \rightarrow WW \rightarrow \mathrm{hadrons}$",
+    "clic_edm_z_qq_pf": r"$e^+e^- \rightarrow Z \rightarrow \mathrm{q}\bar{\mathrm{q}}$",
+    "clic_edm_z_tautau_pf": r"$e^+e^- \rightarrow Z \rightarrow \tau^+\tau^-$",
     "clic_edm_zh_tautau_pf": r"$e^+e^- \rightarrow ZH \rightarrow \tau \tau$",
+    "ild_edm_ttbar_pf": r"$e^+e^- \rightarrow \mathrm{t}\bar{\mathrm{t}}$",
+    "ild_edm_ww_fullhad_pf": r"$e^+e^- \rightarrow WW \rightarrow \mathrm{hadrons}$",
+    "ild_edm_qq_pf": r"$e^+e^- \rightarrow \mathrm{q}\bar{\mathrm{q}}$",
+    "ild_edm_z_qq_pf": r"$e^+e^- \rightarrow Z \rightarrow \mathrm{q}\bar{\mathrm{q}}$",
+    "ild_edm_z_tautau_pf": r"$e^+e^- \rightarrow Z \rightarrow \tau^+\tau^-$",
     "cms_pf_qcd": r"QCD multijets, pileup 55-75",
     "cms_pf_qcd_nopu": r"QCD multijets, no pileup",
     "cms_pf_ttbar": r"$\mathrm{t}\bar{\mathrm{t}}$, pileup 55-75",
@@ -158,15 +171,43 @@ EVALUATION_DATASET_NAMES = {
     "cms_pf_photonjet": r"$\gamma$ + jets, pileup 55-75",
     "cms_pf_photonjet_nopu": r"$\gamma$ + jets, no pileup",
     "colliderml_ttbar_nopu_pf": r"ColliderML ODD, $pp \rightarrow \mathrm{t}\bar{\mathrm{t}}$, no pileup",
+    "colliderml_ttbar_pu200_pf": r"ColliderML ODD, $pp \rightarrow \mathrm{t}\bar{\mathrm{t}}$, pileup 200",
+    "colliderml_dihiggs_nopu_pf": r"ColliderML ODD, $pp \rightarrow \mathrm{HH}$, no pileup",
+    "colliderml_dihiggs_pu200_pf": r"ColliderML ODD, $pp \rightarrow \mathrm{HH}$, pileup 200",
+    "colliderml_ggf_nopu_pf": r"ColliderML ODD, $gg \rightarrow \mathrm{H}$, no pileup",
+    "colliderml_ggf_pu200_pf": r"ColliderML ODD, $gg \rightarrow \mathrm{H}$, pileup 200",
+    "colliderml_hidden_valley_nopu_pf": r"ColliderML ODD, hidden valley, no pileup",
+    "colliderml_higgs_portal_nopu_pf": r"ColliderML ODD, Higgs portal, no pileup",
+    "colliderml_pileup_only_nopu_pf": r"ColliderML ODD, minimum bias, no pileup",
+    "colliderml_zprime_nopu_pf": r"ColliderML ODD, $pp \rightarrow \mathrm{Z}'$, no pileup",
+    "colliderml_zee_pu200_pf": r"ColliderML ODD, $pp \rightarrow \mathrm{Z} \rightarrow ee$, pileup 200",
+    "colliderml_zmumu_pu200_pf": r"ColliderML ODD, $pp \rightarrow \mathrm{Z} \rightarrow \mu\mu$, pileup 200",
     "maia_edm_ttbar_pf": r"MAIA, $\mu^+\mu^- \rightarrow \mathrm{t}\bar{\mathrm{t}}$",
-    "colliderml_ttbar_hits": r"ColliderML ODD hits, $pp \rightarrow \mathrm{t}\bar{\mathrm{t}}$, no pileup",
 }
+# General datasets (tracks, clusters and hits) share the physics-sample labels of their PF view.
+EVALUATION_DATASET_NAMES.update(
+    {
+        name[: -len("_pf")] + "_full": label
+        for name, label in list(EVALUATION_DATASET_NAMES.items())
+        if name.startswith(("cld_edm_", "clic_edm_", "maia_edm_", "idea_edm_", "ild_edm_")) and name.endswith("_pf")
+    }
+)
+EVALUATION_DATASET_NAMES.update(
+    {
+        "colliderml_ttbar_full": EVALUATION_DATASET_NAMES["colliderml_ttbar_nopu_pf"],
+        "colliderml_ttbar_pu200_full": EVALUATION_DATASET_NAMES["colliderml_ttbar_pu200_pf"],
+    }
+)
 
 GENJET_BINS_PT_DATASET = {
     "clic": [10, 20, 40, 60, 80, 100, 200],
     "cld": [10, 20, 40, 60, 80, 100, 200],
     "idea": [10, 20, 40, 60, 80, 100, 200],
+    "idea_hits": [10, 20, 40, 60, 80, 100, 200],
+    "ild": [10, 20, 40, 60, 80, 100, 200],
+    "ild_hits": [10, 20, 40, 60, 80, 100, 200],
     "maia": [10, 20, 40, 60, 80, 100, 200, 400, 800, 1600],
+    "maia_hits": [10, 20, 40, 60, 80, 100, 200, 400, 800, 1600],
     "cms": [10, 20, 40, 60, 80, 100, 200, 400, 800],
     "colliderml": [10, 20, 40, 60, 80, 100, 200, 400, 800],
     "colliderml_hits": [10, 20, 40, 60, 80, 100, 200, 400, 800],
@@ -370,6 +411,10 @@ def colliderml_label(ax):
     return experiment_label(ax, experiment="ColliderML-ODD", tag1="Sim.", tag2="pp (14 TeV)", x1=0.35)
 
 
+def ild_label(ax):
+    return experiment_label(ax, experiment="Key4HEP-ILD", tag1="Sim.", tag2="ee (365 GeV)", x1=0.35)
+
+
 def maia_label(ax):
     return experiment_label(ax, experiment="MAIA", tag1="Sim.", tag2="Muon collider", x1=0.35)
 
@@ -379,9 +424,13 @@ EXPERIMENT_LABELS = {
     "clic": clic_label,
     "cld": cld_label,
     "idea": idea_label,
+    "ild": ild_label,
+    "ild_hits": ild_label,
     "maia": maia_label,
+    "maia_hits": maia_label,
     "clic_hits": clic_label,
     "cld_hits": cld_label,
+    "idea_hits": idea_label,
     "colliderml": colliderml_label,
     "colliderml_hits": colliderml_label,
 }
@@ -488,7 +537,7 @@ def load_eval_data(path, max_events=None):
             yvals[typ + "_py"] = yvals[typ + "_pt"] * yvals[typ + "_sin_phi"]
             yvals[typ + "_pz"] = yvals[typ + "_pt"] * np.sinh(yvals[typ + "_eta"])
 
-    for typ in ["gen", "cand", "pred", "target", "pred_nopu"]:
+    for typ in ["gen", "gen_withpu", "cand", "pred", "target", "pred_nopu"]:
         if typ in data["jets"].fields:
             # Get the jet vectors
             jetvec = vector.awk(data["jets"][typ])
@@ -502,6 +551,8 @@ def load_eval_data(path, max_events=None):
 
     yvals.update(compute_jet_ratio(data, yvals))
     yvals["gen_met"] = data["genmet"]
+    if "genmet_withpu" in data.fields:
+        yvals["gen_withpu_met"] = data["genmet_withpu"]
     return yvals, X, filenames
 
 
@@ -516,6 +567,9 @@ def compute_jet_ratio(data, yvals):
         ("target", "pred"),
         ("target", "cand"),
     ]
+    # gen reference including pileup, where the predictions have one (ColliderML TFDS >= 1.4.0)
+    if "gen_withpu_to_pred" in data["matched_jets"].fields:
+        matches += [("gen_withpu", "pred"), ("gen_withpu", "pred_nopu"), ("gen_withpu", "cand"), ("gen_withpu", "target")]
 
     for match1, match2 in matches:
         for val in ["pt", "eta"]:
@@ -613,7 +667,10 @@ def save_img(outfile, epoch=None, cp_dir=None, comet_experiment=None):
             comet_experiment.log_image(image_path, step=epoch - 1)
 
 
-def plot_jets(yvals, epoch=None, cp_dir=None, comet_experiment=None, sample=None, dataset=None, baseline_yvals=None):
+def plot_jets(
+    yvals, epoch=None, cp_dir=None, comet_experiment=None, sample=None, dataset=None, baseline_yvals=None, reference="gen", file_modifier=""
+):
+    """Jet pt/eta distributions of target, PF, MLPF and the gen reference: "gen", or "gen_withpu" (including pileup)."""
 
     baseline_yvals = baseline_yvals if baseline_yvals is not None else yvals
 
@@ -646,13 +703,13 @@ def plot_jets(yvals, epoch=None, cp_dir=None, comet_experiment=None, sample=None
         label="MLPF",
     )
 
-    pt = awkward.to_numpy(awkward.flatten(yvals["jets_gen_pt"]))
+    pt = awkward.to_numpy(awkward.flatten(yvals[f"jets_{reference}_pt"]))
     plt.hist(
         pt,
         bins=b,
         histtype="step",
         lw=2,
-        label="Truth",
+        label=REFERENCE_LABELS[reference],
     )
 
     plt.xscale("log")
@@ -668,7 +725,7 @@ def plot_jets(yvals, epoch=None, cp_dir=None, comet_experiment=None, sample=None
     EXPERIMENT_LABELS[dataset](ax)
     sample_label(ax, sample)
     save_img(
-        "jet_pt_log.png",
+        f"jet_pt_log{file_modifier}.png",
         epoch,
         cp_dir=cp_dir,
         comet_experiment=comet_experiment,
@@ -704,13 +761,13 @@ def plot_jets(yvals, epoch=None, cp_dir=None, comet_experiment=None, sample=None
         label="MLPF",
     )
 
-    pt = awkward.to_numpy(awkward.flatten(yvals["jets_gen_pt"]))
+    pt = awkward.to_numpy(awkward.flatten(yvals[f"jets_{reference}_pt"]))
     plt.hist(
         pt,
         bins=b,
         histtype="step",
         lw=2,
-        label="Truth",
+        label=REFERENCE_LABELS[reference],
     )
 
     plt.xlabel("jet $p_T$")
@@ -724,7 +781,7 @@ def plot_jets(yvals, epoch=None, cp_dir=None, comet_experiment=None, sample=None
     EXPERIMENT_LABELS[dataset](ax)
     sample_label(ax, sample)
     save_img(
-        "jet_pt.png",
+        f"jet_pt{file_modifier}.png",
         epoch,
         cp_dir=cp_dir,
         comet_experiment=comet_experiment,
@@ -759,13 +816,13 @@ def plot_jets(yvals, epoch=None, cp_dir=None, comet_experiment=None, sample=None
         label="MLPF",
     )
 
-    eta = awkward.to_numpy(awkward.flatten(yvals["jets_gen_eta"]))
+    eta = awkward.to_numpy(awkward.flatten(yvals[f"jets_{reference}_eta"]))
     plt.hist(
         eta,
         bins=b,
         histtype="step",
         lw=2,
-        label="Truth",
+        label=REFERENCE_LABELS[reference],
     )
 
     plt.xlabel("jet $\eta$")
@@ -779,7 +836,7 @@ def plot_jets(yvals, epoch=None, cp_dir=None, comet_experiment=None, sample=None
     EXPERIMENT_LABELS[dataset](ax)
     sample_label(ax, sample)
     save_img(
-        "jet_eta.png",
+        f"jet_eta{file_modifier}.png",
         epoch,
         cp_dir=cp_dir,
         comet_experiment=comet_experiment,
@@ -799,7 +856,10 @@ def plot_jet_ratio(
     sample=None,
     baseline_yvals=None,
     response_rel_pt_cut=0.5,
+    reference="gen",
 ):
+    """Jet response of target, PF and MLPF vs the gen reference ("gen", or "gen_withpu" including pileup); with
+    reference="gen" also PF and MLPF vs the target jets, which do not depend on the gen reference."""
     baseline_yvals = baseline_yvals if baseline_yvals is not None else yvals
     plt.figure()
     ax = plt.axes()
@@ -808,40 +868,40 @@ def plot_jet_ratio(
         bins = np.linspace(0, 5, 500)
 
     ret_dict = {}
-    p = med_iqr(yvals["jet_ratio_gen_to_target_pt"])
-    ret_dict["jet_ratio_gen_to_target_pt"] = jet_response_metrics(yvals, "gen", "target", response_rel_pt_cut)
+    p = med_iqr(yvals[f"jet_ratio_{reference}_to_target_pt"])
+    ret_dict[f"jet_ratio_{reference}_to_target_pt"] = jet_response_metrics(yvals, reference, "target", response_rel_pt_cut)
     plt.hist(
-        yvals["jet_ratio_gen_to_target_pt"],
+        yvals[f"jet_ratio_{reference}_to_target_pt"],
         bins=bins,
         histtype="step",
         lw=2,
         label="target $({:.2f}\pm{:.2f})$".format(p[0], p[1]),
     )
 
-    p = med_iqr(baseline_yvals["jet_ratio_gen_to_cand_pt"])
-    ret_dict["jet_ratio_gen_to_cand_pt"] = jet_response_metrics(baseline_yvals, "gen", "cand", response_rel_pt_cut)
+    p = med_iqr(baseline_yvals[f"jet_ratio_{reference}_to_cand_pt"])
+    ret_dict[f"jet_ratio_{reference}_to_cand_pt"] = jet_response_metrics(baseline_yvals, reference, "cand", response_rel_pt_cut)
     plt.hist(
-        baseline_yvals["jet_ratio_gen_to_cand_pt"],
+        baseline_yvals[f"jet_ratio_{reference}_to_cand_pt"],
         bins=bins,
         histtype="step",
         lw=2,
         label="PF $({:.2f}\pm{:.2f})$".format(p[0], p[1]),
     )
 
-    p = med_iqr(yvals["jet_ratio_gen_to_pred_pt"])
-    ret_dict["jet_ratio_gen_to_pred_pt"] = jet_response_metrics(yvals, "gen", "pred", response_rel_pt_cut)
+    p = med_iqr(yvals[f"jet_ratio_{reference}_to_pred_pt"])
+    ret_dict[f"jet_ratio_{reference}_to_pred_pt"] = jet_response_metrics(yvals, reference, "pred", response_rel_pt_cut)
     plt.hist(
-        yvals["jet_ratio_gen_to_pred_pt"],
+        yvals[f"jet_ratio_{reference}_to_pred_pt"],
         bins=bins,
         histtype="step",
         lw=2,
         label="MLPF $({:.2f}\pm{:.2f})$".format(p[0], p[1]),
     )
 
-    p = med_iqr(yvals["jet_ratio_gen_to_pred_nopu_pt"])
-    ret_dict["jet_ratio_gen_to_pred_nopu_pt"] = jet_response_metrics(yvals, "gen", "pred_nopu", response_rel_pt_cut)
+    p = med_iqr(yvals[f"jet_ratio_{reference}_to_pred_nopu_pt"])
+    ret_dict[f"jet_ratio_{reference}_to_pred_nopu_pt"] = jet_response_metrics(yvals, reference, "pred_nopu", response_rel_pt_cut)
     plt.hist(
-        yvals["jet_ratio_gen_to_pred_nopu_pt"],
+        yvals[f"jet_ratio_{reference}_to_pred_nopu_pt"],
         bins=bins,
         histtype="step",
         lw=2,
@@ -870,6 +930,8 @@ def plot_jet_ratio(
         cp_dir=cp_dir,
         comet_experiment=comet_experiment,
     )
+    if reference != "gen":
+        return ret_dict
 
     plt.figure()
     ax = plt.axes()

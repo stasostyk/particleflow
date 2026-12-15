@@ -1,10 +1,14 @@
 # This file contains the structure of the MLPF configuration and some generic defaults.
 # Dataset-specific overrides are in particleflow_spec.yaml
 from pydantic import BaseModel, Field, ConfigDict, model_validator
-from typing import List, Optional, Dict, Any, Tuple
-from dataclasses import dataclass, fields
+from typing import List, Optional, Dict, Any, Tuple, Literal
+from dataclasses import dataclass, field, fields
+import math
 import os
 from enum import Enum
+from pathlib import Path
+import yaml
+from mlpf.batching import DeviceMicrobatchPolicy, GPURequirement
 from mlpf.utils import (
     resolve_path,
     load_spec,
@@ -19,9 +23,13 @@ class Dataset(Enum):
     CLIC = "clic"
     CLD = "cld"
     IDEA = "idea"
+    ILD = "ild"
     MAIA = "maia"
     CLIC_HITS = "clic_hits"
     CLD_HITS = "cld_hits"
+    IDEA_HITS = "idea_hits"
+    ILD_HITS = "ild_hits"
+    MAIA_HITS = "maia_hits"
     COLLIDERML = "colliderml"
     COLLIDERML_HITS = "colliderml_hits"
 
@@ -72,6 +80,7 @@ SOURCE_IDS = {
     Dataset.IDEA.value: 4,
     Dataset.COLLIDERML.value: 5,
     Dataset.MAIA.value: 6,
+    Dataset.ILD.value: 7,
 }
 SOURCE_LABELS = {source_id: source_name for source_name, source_id in SOURCE_IDS.items()}
 
@@ -79,6 +88,7 @@ INPUT_TYPE_IDS = {
     "unknown": 0,
     "hits": 1,
     "pf": 2,
+    "full": 4,
 }
 INPUT_TYPE_LABELS = {input_type_id: input_type_name for input_type_name, input_type_id in INPUT_TYPE_IDS.items()}
 
@@ -91,9 +101,39 @@ def dataset_source_id(dataset_name: str) -> int:
 
 
 def dataset_input_type_id(dataset_name: str) -> int:
-    if "_hits" in dataset_name:
-        return INPUT_TYPE_IDS["hits"]
+    # General datasets: the loader reports "hits" instead when only hit kinds are selected.
+    if dataset_name.endswith("_full") or "_full:" in dataset_name or "_full/" in dataset_name:
+        return INPUT_TYPE_IDS["full"]
     return INPUT_TYPE_IDS["pf"]
+
+
+def dataset_for_sample(sample_name: str, default: "Dataset") -> "Dataset":
+    """Return the Dataset a TFDS sample belongs to, e.g. colliderml_ttbar_nopu_pf -> COLLIDERML."""
+    source = SOURCE_LABELS.get(dataset_source_id(sample_name), "unknown")
+    if source == "unknown":
+        return default
+    # Full datasets are read by the raw-hit model family (default element selection: hits).
+    if dataset_input_type_id(sample_name) == INPUT_TYPE_IDS["full"]:
+        source = f"{source}_hits"
+    try:
+        return Dataset(source)
+    except ValueError:
+        return default
+
+
+def parse_data_dir(values):
+    """--data-dir values: one PATH, or one SOURCE=PATH per detector (cld=/a clic=/b)."""
+    if values is None or isinstance(values, (str, dict)):
+        return values
+    if len(values) == 1 and "=" not in values[0]:
+        return values[0]
+    data_dirs = {}
+    for value in values:
+        source, separator, path = value.partition("=")
+        if not separator or not source or not path:
+            raise ValueError(f"--data-dir takes one PATH or one SOURCE=PATH per detector, got {values}")
+        data_dirs[source] = path
+    return data_dirs
 
 
 class RegressionMode(Enum):
@@ -136,6 +176,46 @@ class AttentionType(Enum):
 class KernelType(Enum):
     GAUSSIAN = "gaussian"
     ATTENTION = "attention"
+
+
+# Tracker hit collection -> (its reco -> sim hit relation, its SimTrackerHit collection).
+# Marlin-based key4hep productions (CLIC, CLD):
+KEY4HEP_TRACKER_HITS = {
+    "ITrackerHits": ("InnerTrackerBarrelHitsRelations", "InnerTrackerBarrelCollection"),
+    "ITrackerEndcapHits": ("InnerTrackerEndcapHitsRelations", "InnerTrackerEndcapCollection"),
+    "OTrackerHits": ("OuterTrackerBarrelHitsRelations", "OuterTrackerBarrelCollection"),
+    "OTrackerEndcapHits": ("OuterTrackerEndcapHitsRelations", "OuterTrackerEndcapCollection"),
+    "VXDEndcapTrackerHits": ("VXDEndcapTrackerHitRelations", "VertexEndcapCollection"),
+    "VXDTrackerHits": ("VXDTrackerHitRelations", "VertexBarrelCollection"),
+}
+# MAIA with MuColl v3.2 (MAIAConfig, Common/tracker_collections.py):
+MAIA_TRACKER_HITS = {
+    f"{prefix}Hits": (f"{prefix}HitsRelations", sim)
+    for prefix, sim in (
+        ("VXDBarrel", "VertexBarrelCollection"),
+        ("VXDEndcap", "VertexEndcapCollection"),
+        ("ITBarrel", "InnerTrackerBarrelCollection"),
+        ("ITEndcap", "InnerTrackerEndcapCollection"),
+        ("OTBarrel", "OuterTrackerBarrelCollection"),
+        ("OTEndcap", "OuterTrackerEndcapCollection"),
+    )
+}
+# MAIA with MuColl v2.9 (Marlin, converted from LCIO):
+MAIA_V29_TRACKER_HITS = {
+    f"{prefix}TrackerHits": (f"{prefix}TrackerHitsRelations", sim)
+    for prefix, sim in (
+        ("IB", "InnerTrackerBarrelCollection"),
+        ("IE", "InnerTrackerEndcapCollection"),
+        ("OB", "OuterTrackerBarrelCollection"),
+        ("OE", "OuterTrackerEndcapCollection"),
+        ("VB", "VertexBarrelCollection"),
+        ("VE", "VertexEndcapCollection"),
+    )
+}
+# MAIA's CalohitMCTruthLink links the digitised calorimeter hits, while the clusters reference the
+# reconstructed ones, which are the same cells in the same order.
+MAIA_CALO_LINK_COLLECTIONS = {f"{calo}CollectionDigi": f"{calo}CollectionRec" for calo in ("EcalBarrel", "EcalEndcap", "HcalBarrel", "HcalEndcap")}
+MAIA_CALO_HITS = [f"{calo}CollectionRec" for calo in ("EcalBarrel", "EcalEndcap", "HcalBarrel", "HcalEndcap")]
 
 
 class EDM4HEP:
@@ -184,6 +264,10 @@ class EDM4HEP:
         def get_names(cls):
             return [f.name for f in fields(cls)]
 
+    # Track columns a detector can append after TrackFeatures (Detector.track_ecal_entry): the
+    # (eta, phi) of the track state at the calorimeter seen from the origin, named as on CMS.
+    ECAL_ENTRY_TRACK_FEATURES = ("eta_ecal", "phi_ecal")
+
     @dataclass
     class ClusterFeatures:
         elemtype: Any
@@ -228,11 +312,89 @@ class EDM4HEP:
         # collection rather than by subdetector, because subdetector 2 also holds other
         # systems (LumiCal on CLIC).
         muon_collections: Tuple[str, ...] = ()
+        # Collection names; the defaults are those of the Marlin-based CLIC and CLD productions.
+        mc_collection: str = "MCParticles"
+        track_collection: str = "SiTracks_Refitted"
+        # A subset of track_collection holding the tracks to use, the ones Pandora used; "" for all.
+        track_subset: str = ""
+        # Track -> MCParticle links, weighted by the fraction of the track's hits.
+        track_truth_collection: str = "SiTracksMCTruthLink"
+        # Tracker hit collection -> (reco -> sim relation, SimTrackerHit collection); None for KEY4HEP_TRACKER_HITS.
+        tracker_relations: Optional[Dict[str, Tuple[str, str]]] = None
+        # dEdx comes from a <track_collection>_dQdx collection; without one it is 0.
+        track_has_dqdx: bool = True
+        # Collections CalohitMCTruthLink links from -> the index-aligned collections the clusters reference.
+        calohit_link_collections: Dict[str, str] = field(default_factory=dict)
+        # Reco -> SimCalorimeterHit relations to follow for hit collections that CalohitMCTruthLink
+        # does not cover; the sim hits' CaloHitContributions name the MCParticles and their energies.
+        hit_truth_relations: Tuple[str, ...] = ()
+        # Append the track state at the calorimeter as ECAL_ENTRY_TRACK_FEATURES. In a strong field a
+        # track enters the calorimeter, where its clusters are, far from its vertex direction.
+        track_ecal_entry: bool = False
+        # Cluster eta/phi from the centre of gravity instead of Pandora's iTheta/phi, which is the
+        # inertia axis of the hits: a shower direction, not where the cluster is.
+        cluster_angles_from_position: bool = False
+        # Target-to-track/cluster assignment rule of assign_genparticles_to_obj_and_merge.
+        target_assignment: str = "greedy"
+
+        def track_feature_names(self) -> List[str]:
+            extra = list(EDM4HEP.ECAL_ENTRY_TRACK_FEATURES) if self.track_ecal_entry else []
+            return EDM4HEP.TrackFeatures.get_names() + extra
 
     # Registry of supported key4hep detector scenarios. Add new detectors here;
     # mlpf/data/key4hep/postprocessing.py and tests/validate_parquet.py pick up
     # the B-field and hit collections from this configuration.
     DETECTORS = {
+        "ild": Detector(
+            name="ild",
+            b_field=2.0,
+            hit_collections=[
+                "EcalBarrelCollectionRec",
+                "EcalBarrelCollectionGapHits",
+                "EcalEndcapsCollectionRec",
+                "EcalEndcapsCollectionGapHits",
+                "EcalEndcapRingCollectionRec",
+                "HcalBarrelCollectionRec",
+                "HcalEndcapsCollectionRec",
+                "HcalEndcapRingCollectionRec",
+                "MUON",
+                "LCAL",
+                "LHCAL",
+                "VertexBarrelTrackerHits",
+                "VertexEndcapTrackerHits",
+                "InnerTrackerBarrelHits",
+                "InnerTrackerEndcapHits",
+                "TPCTrackerHits",
+                "SETSpacePoints",
+            ],
+            muon_collections=("MUON",),
+            track_collection="MarlinTrkTracks",
+            track_has_dqdx=False,
+            # Wrapped Marlin reconstruction loses collection CellIDEncoding
+            # metadata. This qualification exposes PF inputs only.
+            require_cellid_encoding=False,
+            track_truth_collection="MarlinTrkTracksMCTruthLink",
+            tracker_relations={
+                "VertexBarrelTrackerHits": (
+                    "VertexBarrelTrackerHitRelations",
+                    "VertexBarrelCollection",
+                ),
+                "VertexEndcapTrackerHits": (
+                    "VertexEndcapTrackerHitRelations",
+                    "VertexEndcapCollection",
+                ),
+                "InnerTrackerBarrelHits": (
+                    "InnerTrackerBarrelHitRelations",
+                    "InnerTrackerBarrelCollection",
+                ),
+                "InnerTrackerEndcapHits": (
+                    "InnerTrackerEndcapHitRelations",
+                    "InnerTrackerEndcapCollection",
+                ),
+                "TPCTrackerHits": ("TPCTrackerHitRelations", "TPCCollection"),
+                "SETSpacePoints": ("SETSpacePointRelations", "SETCollection"),
+            },
+        ),
         "idea": Detector(
             name="idea",
             b_field=2.0,
@@ -280,26 +442,46 @@ class EDM4HEP:
             ],
             muon_collections=("MUON",),
         ),
+        # MuColl v3.2: Gaudi reconstruction (MAIAConfig digi_reco_steer.py) writing EDM4hep directly
         "maia": Detector(
             name="maia",
             b_field=5.0,
-            hit_collections=[
-                "EcalBarrelCollectionRec",
-                "EcalEndcapCollectionRec",
-                "HcalBarrelCollectionRec",
-                "HcalEndcapCollectionRec",
-                "MUON",
-                "IBTrackerHits",
-                "IETrackerHits",
-                "OBTrackerHits",
-                "OETrackerHits",
-                "VBTrackerHits",
-                "VETrackerHits",
-            ],
-            # MAIA samples are converted from LCIO with an empty podio metadata tree, so no
-            # CellIDEncoding is available for any collection.
+            hit_collections=MAIA_CALO_HITS + ["MuonBarrelHits", "MuonEndcapHits"] + list(MAIA_TRACKER_HITS),
+            muon_collections=("MuonBarrelHits", "MuonEndcapHits"),
+            # CalohitMCTruthLink covers the calorimeters only, so without this the muon-system hits have
+            # no truth contributor at all.
+            hit_truth_relations=("MuonBarrelHitsRelations", "MuonEndcapHitsRelations"),
+            # At 5 T a 5 GeV track reaches the ECAL 0.3 rad in phi from its vertex direction.
+            track_ecal_entry=True,
+            cluster_angles_from_position=True,
+            # Majority-owned tracks, then a bipartite cluster matching, as on ColliderML. The track
+            # truth-link weights are hit fractions, which this rule needs.
+            target_assignment="majority_energy",
+            # AllTracks holds every CKF track; SiTracks, the deduplicated and filtered tracks that
+            # Pandora uses and SiTrackRelations links, is a subset of it. There is no refit and no dQdx.
+            track_collection="AllTracks",
+            track_subset="SiTracks",
+            track_truth_collection="SiTrackRelations",
+            track_has_dqdx=False,
+            tracker_relations=dict(MAIA_TRACKER_HITS),
+            calohit_link_collections=dict(MAIA_CALO_LINK_COLLECTIONS),
+        ),
+        # MuColl v2.9: Marlin reconstruction converted from LCIO, as in the datasets up to
+        # maia_edm_ttbar_pf 1.2.0
+        "maia_v29": Detector(
+            name="maia_v29",
+            b_field=5.0,
+            hit_collections=MAIA_CALO_HITS + ["MUON"] + list(MAIA_V29_TRACKER_HITS),
+            # converted from LCIO with an empty podio metadata tree: no CellIDEncoding for any collection
             require_cellid_encoding=False,
             muon_collections=("MUON",),
+            hit_truth_relations=("RelationMuonHit",),
+            track_ecal_entry=True,
+            cluster_angles_from_position=True,
+            target_assignment="majority_energy",
+            mc_collection="MCParticle",
+            tracker_relations=dict(MAIA_V29_TRACKER_HITS),
+            calohit_link_collections=dict(MAIA_CALO_LINK_COLLECTIONS),
         ),
         # OpenDataDetector as released by ColliderML release 1; not EDM4hep geometry, but the
         # registry is the single place the B-field comes from for downstream tools, so the
@@ -314,8 +496,8 @@ class EDM4HEP:
     }
 
 
-def get_edm4hep_x_features():
-    track_names = EDM4HEP.TrackFeatures.get_names()
+def get_edm4hep_x_features(track_names=None):
+    track_names = EDM4HEP.TrackFeatures.get_names() if track_names is None else track_names
     cluster_names = EDM4HEP.ClusterFeatures.get_names()
     max_len = max(len(track_names), len(cluster_names))
     features = []
@@ -364,6 +546,7 @@ ELEM_TYPES = {
     Dataset.CLD.value: [0, 1, 2],  # 1 - track, 2 - cluster
     Dataset.IDEA.value: [0, 1, 2],  # 1 - truth-seeded proxy track, 2 - cluster
     Dataset.MAIA.value: [0, 1, 2],  # 1 - track, 2 - cluster
+    Dataset.ILD.value: [0, 1, 2],
     Dataset.CLIC_HITS.value: [0, 1, 2],  # 1 - tracker hit, 2 - calorimeter hit
     Dataset.CLD_HITS.value: [0, 1, 2],  # 1 - tracker hit, 2 - calorimeter hit
     Dataset.COLLIDERML.value: [0, 1, 2],  # 1 - track, 2 - cluster
@@ -377,6 +560,7 @@ ELEM_TYPES_NONZERO = {
     Dataset.CLD.value: [1, 2],
     Dataset.IDEA.value: [1, 2],
     Dataset.MAIA.value: [1, 2],
+    Dataset.ILD.value: [1, 2],
     Dataset.CLIC_HITS.value: [1, 2],
     Dataset.CLD_HITS.value: [1, 2],
     Dataset.COLLIDERML.value: [1, 2],
@@ -398,6 +582,7 @@ CLASS_LABELS = {
     Dataset.CLIC.value: [0, 211, 130, 22, 11, 13],
     Dataset.CLD.value: [0, 211, 130, 22, 11, 13],
     Dataset.IDEA.value: [0, 211, 130, 22, 11, 13],
+    Dataset.ILD.value: [0, 211, 130, 22, 11, 13],
     Dataset.MAIA.value: [0, 211, 130, 22, 11, 13],
     Dataset.CLIC_HITS.value: [0, 211, 130, 22, 11, 13],
     Dataset.CLD_HITS.value: [0, 211, 130, 22, 11, 13],
@@ -457,9 +642,38 @@ CLASS_NAMES_LATEX = {
         r"$e^\pm$",
         r"$\mu^\pm$",
     ],
-    Dataset.MAIA.value: ["none", "Charged Hadron", "Neutral Hadron", r"$\gamma$", r"$e^\pm$", r"$\mu^\pm$"],
-    Dataset.COLLIDERML.value: ["none", "Charged Hadron", "Neutral Hadron", r"$\gamma$", r"$e^\pm$", r"$\mu^\pm$"],
-    Dataset.COLLIDERML_HITS.value: ["none", "Charged Hadron", "Neutral Hadron", r"$\gamma$", r"$e^\pm$", r"$\mu^\pm$"],
+    Dataset.MAIA.value: [
+        "none",
+        "Charged Hadron",
+        "Neutral Hadron",
+        r"$\gamma$",
+        r"$e^\pm$",
+        r"$\mu^\pm$",
+    ],
+    Dataset.ILD.value: [
+        "none",
+        "Charged Hadron",
+        "Neutral Hadron",
+        r"$\gamma$",
+        r"$e^\pm$",
+        r"$\mu^\pm$",
+    ],
+    Dataset.COLLIDERML.value: [
+        "none",
+        "Charged Hadron",
+        "Neutral Hadron",
+        r"$\gamma$",
+        r"$e^\pm$",
+        r"$\mu^\pm$",
+    ],
+    Dataset.COLLIDERML_HITS.value: [
+        "none",
+        "Charged Hadron",
+        "Neutral Hadron",
+        r"$\gamma$",
+        r"$e^\pm$",
+        r"$\mu^\pm$",
+    ],
 }
 CLASS_NAMES = {
     Dataset.CMS.value: [
@@ -477,6 +691,7 @@ CLASS_NAMES = {
     Dataset.CLD.value: ["none", "chhad", "nhad", "gamma", "ele", "mu"],
     Dataset.IDEA.value: ["none", "chhad", "nhad", "gamma", "ele", "mu"],
     Dataset.MAIA.value: ["none", "chhad", "nhad", "gamma", "ele", "mu"],
+    Dataset.ILD.value: ["none", "chhad", "nhad", "gamma", "ele", "mu"],
     Dataset.CLIC_HITS.value: ["none", "chhad", "nhad", "gamma", "ele", "mu"],
     Dataset.CLD_HITS.value: ["none", "chhad", "nhad", "gamma", "ele", "mu"],
     Dataset.COLLIDERML.value: ["none", "chhad", "nhad", "gamma", "ele", "mu"],
@@ -534,10 +749,53 @@ CLASS_NAMES_CAPITALIZED = {
         "Electron",
         "Muon",
     ],
-    Dataset.MAIA.value: ["none", "Charged hadron", "Neutral hadron", "Photon", "Electron", "Muon"],
-    Dataset.COLLIDERML.value: ["none", "Charged hadron", "Neutral hadron", "Photon", "Electron", "Muon"],
-    Dataset.COLLIDERML_HITS.value: ["none", "Charged hadron", "Neutral hadron", "Photon", "Electron", "Muon"],
+    Dataset.MAIA.value: [
+        "none",
+        "Charged hadron",
+        "Neutral hadron",
+        "Photon",
+        "Electron",
+        "Muon",
+    ],
+    Dataset.ILD.value: [
+        "none",
+        "Charged hadron",
+        "Neutral hadron",
+        "Photon",
+        "Electron",
+        "Muon",
+    ],
+    Dataset.COLLIDERML.value: [
+        "none",
+        "Charged hadron",
+        "Neutral hadron",
+        "Photon",
+        "Electron",
+        "Muon",
+    ],
+    Dataset.COLLIDERML_HITS.value: [
+        "none",
+        "Charged hadron",
+        "Neutral hadron",
+        "Photon",
+        "Electron",
+        "Muon",
+    ],
 }
+
+# Feature widths of the element kinds of the general *_full datasets.
+FULL_ELEMENT_WIDTHS = {
+    "track": len(EDM4HEP.TrackFeatures.get_names()),
+    "cluster": len(EDM4HEP.ClusterFeatures.get_names()),
+    "hit_tracker": len(EDM4HEP.HitFeatures.get_names()),
+    "hit_calo": len(EDM4HEP.HitFeatures.get_names()),
+}
+FULL_ELEMENT_WIDTHS_BY_SOURCE = {
+    # ColliderML writes tracks and clusters in a 17-column union layout.
+    "colliderml": {**FULL_ELEMENT_WIDTHS, "track": 17, "cluster": 17},
+    "maia": {**FULL_ELEMENT_WIDTHS, "track": len(EDM4HEP.DETECTORS["maia"].track_feature_names())},
+}
+
 
 X_FEATURES = {
     Dataset.CMS.value: [
@@ -600,7 +858,8 @@ X_FEATURES = {
     Dataset.CLIC.value: get_edm4hep_x_features(),
     Dataset.CLD.value: get_edm4hep_x_features(),
     Dataset.IDEA.value: get_edm4hep_x_features(),
-    Dataset.MAIA.value: get_edm4hep_x_features(),
+    Dataset.MAIA.value: get_edm4hep_x_features(EDM4HEP.DETECTORS["maia"].track_feature_names()),
+    Dataset.ILD.value: get_edm4hep_x_features(),
     Dataset.CLIC_HITS.value: EDM4HEP.HitFeatures.get_names(),
     Dataset.CLD_HITS.value: EDM4HEP.HitFeatures.get_names(),
     Dataset.COLLIDERML.value: [
@@ -622,10 +881,12 @@ X_FEATURES = {
         "Null | sigma_y",
         "Null | sigma_z",
     ],
-    # ColliderML hits view mirrors the key4hep hits view (edm4hep_utils/utils_hits.py):
-    # hits in the 15-wide EDM4hep hit layout carry targets directly.
+    # ColliderML hit inputs use the 15-wide key4hep EDM4hep hit layout.
     Dataset.COLLIDERML_HITS.value: EDM4HEP.HitFeatures.get_names(),
 }
+
+# Datasets whose elements are tracks (1) and clusters (2), the sources model.feature_bag supports.
+TRACK_CLUSTER_SOURCES = tuple(source for source in SOURCE_IDS if source in X_FEATURES and ELEM_TYPES_NONZERO.get(source) == [1, 2])
 
 
 @dataclass(frozen=True, slots=True)
@@ -639,6 +900,14 @@ class JetConfig:
 
 
 JET_CONFIG = {
+    Dataset.ILD.value: JetConfig(
+        algorithm="ee_genkt_algorithm",
+        radius=0.4,
+        p=-1.0,
+        pt_cut=5.0,
+        match_dr=0.1,
+        match_rel_pt=0.5,
+    ),
     Dataset.MAIA.value: JetConfig(
         algorithm="ee_genkt_algorithm",
         radius=0.4,
@@ -710,8 +979,93 @@ JET_CONFIG = {
     ),
 }
 
+# IDEA, ILD and MAIA hit inputs (general *_full datasets): hit-input layout of cld_hits, physics
+# conventions (classes, jets) of the detector's track/cluster model.
+for _hits, _detector in ((Dataset.IDEA_HITS, Dataset.IDEA), (Dataset.ILD_HITS, Dataset.ILD), (Dataset.MAIA_HITS, Dataset.MAIA)):
+    for _table, _source in (
+        (ELEM_TYPES, Dataset.CLD_HITS),
+        (ELEM_TYPES_NONZERO, Dataset.CLD_HITS),
+        (X_FEATURES, Dataset.CLD_HITS),
+        (CLASS_LABELS, _detector),
+        (CLASS_NAMES_LATEX, _detector),
+        (CLASS_NAMES, _detector),
+        (CLASS_NAMES_CAPITALIZED, _detector),
+        (JET_CONFIG, _detector),
+    ):
+        _table[_hits.value] = _table[_source.value]
+
 
 Y_FEATURES = ParticleFeatures.get_names()
+
+# Input normalization statistics (mlpf/model/input_normalization.py). Positive quantities with
+# fat-tailed distributions spanning orders of magnitude, by their X_FEATURES names, are standardized
+# after log1p(x / scale): the log takes over above the scale. Energies and momenta (GeV) reach down
+# to 10 MeV in ColliderML and IDEA clusters; energy_other and energy_muon are mostly 0, else below 10 MeV.
+LOG1P_SCALES = {
+    "pt": 0.01,
+    "e": 0.01,  # CMS energy
+    "et": 0.01,
+    "p": 0.01,
+    "energy": 0.01,
+    "energy_ecal": 0.01,  # Also IDEA name for Cherenkov energy
+    "energy_hcal": 0.01,  # Also IDEA name for scintillation energy
+    "energy_other": 1e-4,
+    "energy_muon": 1e-4,
+    "chi2": 1.0,
+    "radiusOfInnermostHit": 1.0,
+    "num_hits": 1.0,
+    "pterror": 0.01,  # CMS transverse momentum uncertainty
+    "num_muon_hits": 1.0,
+    "sigma_x": 1.0,
+    "sigma_y": 1.0,
+    "sigma_z": 1.0,
+}
+# Bounds of the raw values, applied before log1p: a few CLD/CLIC tracks have failed fits with
+# negative chi2 or tanLambda, omega, D0 and Z0 orders of magnitude beyond any physical track.
+CLIP_BOUNDS = {
+    "chi2": (0.0, math.inf),
+    "tanLambda": (-20.0, 20.0),
+    "omega": (-0.1, 0.1),
+    "D0": (-2000.0, 2000.0),
+    "Z0": (-2000.0, 2000.0),
+}
+ELEMENT_TYPES = {1: "track", 2: "cluster"}
+STATS_DIR = Path(__file__).parent / "model" / "input_normalization_stats"
+
+
+def column_names(dataset, elemtype):
+    """Name of each input column of one element type; X_FEATURES writes "<track> | <cluster>" where they differ."""
+    return [name.split(" | ")[elemtype - 1] if " | " in name else name for name in X_FEATURES[dataset]]
+
+
+def column_transform(name):
+    """Transform of an input column before standardization, as recorded in its statistics."""
+    return {"log1p_scale": LOG1P_SCALES.get(name), "clip": list(CLIP_BOUNDS[name]) if name in CLIP_BOUNDS else None}
+
+
+def stats_path(dataset, version):
+    return STATS_DIR / f"{dataset}_{version}.yaml"
+
+
+def load_stats(dataset, version):
+    """Statistics of a dataset version, checked against the current column names and transforms."""
+    path = stats_path(dataset, version)
+    if not path.exists():
+        raise ValueError(f"No input normalization statistics {path}: run scripts/compute_input_normalization_stats.py")
+    stats = yaml.safe_load(path.read_text())
+    for elemtype, name in ELEMENT_TYPES.items():
+        names = column_names(dataset, elemtype)
+        for column in stats[name]:
+            if not math.isfinite(column["mean"]) or not math.isfinite(column["std"]):
+                raise ValueError(f"{path} has a {name} column {column['column']} mean or std that is not finite: {column}")
+            recorded = {"name": column["name"], "log1p_scale": column.get("log1p_scale"), "clip": column.get("clip")}
+            expected = {"name": names[column["column"]], **column_transform(names[column["column"]])}
+            if recorded != expected:
+                raise ValueError(
+                    f"{path} has {name} column {column['column']} as {recorded}, not {expected}: "
+                    "recompute it with scripts/compute_input_normalization_stats.py"
+                )
+    return stats
 
 
 class GNNLSHConfig(BaseModel):
@@ -745,6 +1099,8 @@ class AttentionConfig(BaseModel):
     layernorm: bool = True
     num_heads: int = 16
     head_dim: int = 16
+    width: Optional[int] = Field(default=None, gt=0)  # input encoder and elementwise heads
+    ffn_dim: Optional[int] = Field(default=None, gt=0)  # backbone FFN, defaults to the embedding dimension
     attention_type: AttentionType = AttentionType.FLASH
     dropout_conv_reg_mha: float = 0.0
     dropout_conv_reg_ff: float = 0.0
@@ -810,6 +1166,8 @@ class HEPTConfig(BaseModel):
 
 class HEPTv2Config(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    activation_checkpointing: bool = False
+    pack_padding: bool = False
     embedding_dim: int = 128
     width: int = 512
     num_convs: int = 6
@@ -817,12 +1175,23 @@ class HEPTv2Config(BaseModel):
     dropout_ff: float = 0.1
     activation: Activation = Activation.ELU
     pe_type: str = "learned"
+    share_position_embedding: bool = False
     block_size: int = 100
     n_hashes: int = 3
     num_regions: int = 140
     deterministic_hashing: bool = True
     num_w_per_dist: int = 10
     mlp_ratio: float = 4.0
+    # Hash tracks at their calorimeter entry point instead of their vertex direction, where their
+    # clusters' positions are (mlpf/model/calo_entry.py). Helix-extrapolated for
+    # colliderml/clic/cld/idea/maia, read from eta_ecal/phi_ecal for cms. The radius/endcap |z|
+    # default to the detector's calorimeter geometry (calo_entry.py; required for maia).
+    track_hash_at_calo: bool = False
+    track_hash_calo_radius_mm: Optional[float] = Field(default=None, gt=0.0)
+    track_hash_calo_endcap_z_mm: Optional[float] = Field(default=None, gt=0.0)
+    # Hash clusters at the direction of their centroid position instead of their eta/phi features,
+    # which are Pandora's shower-axis direction on the key4hep PF datasets (clic/cld/idea/maia only).
+    cluster_hash_at_centroid: bool = False
 
 
 class BackboneConfig(BaseModel):
@@ -848,7 +1217,15 @@ class HitFeatureEngineeringConfig(BaseModel):
     enabled: bool = True
     geometry: bool = True
     tracker_neighborhood: bool = False
+    tracker_momentum: bool = False
+    tracker_doublets: bool = False
     calorimeter_neighborhood: bool = True
+
+    @model_validator(mode="after")
+    def validate_tracker_momentum(self):
+        if self.tracker_momentum and not self.tracker_neighborhood:
+            raise ValueError("tracker_momentum requires tracker_neighborhood")
+        return self
 
 
 class SetMatcherConfig(BaseModel):
@@ -877,18 +1254,82 @@ class SetDecoderConfig(BaseModel):
     ffn_multiplier: float = Field(default=4.0, gt=0.0)
     dropout: float = Field(default=0.0, ge=0.0, lt=1.0)
     query_init: SetQueryInit = SetQueryInit.LEARNED
-    local_attention_radius: Optional[float] = Field(default=None, gt=0.0)
+    local_attention_radius: Optional[float] = Field(
+        default=None, gt=0.0, description="Legacy name for the per-layer query reference update scale; attention remains unmasked."
+    )
+    attention_mode: Literal["global-flash", "sectorized"] = "global-flash"
+    num_sectors: int = Field(default=32, gt=0)
+    sector_neighbors: int = Field(default=1, ge=0)
     tracker_query_fraction: float = Field(default=0.5, ge=0.0, le=1.0)
+    proposal_mode: Literal["topk", "grid-diverse"] = "topk"
+    proposal_grid_size: float = Field(default=0.1, gt=0.0)
+    use_aggregate_anchors: bool = False
+    aggregate_grid_size: float = Field(default=0.1, gt=0.0)
     presence_threshold: float = Field(default=0.5, gt=0.0, lt=1.0)
     no_object_weight: float = Field(default=1.0, gt=0.0)
     cardinality_loss_weight: float = Field(default=0.0, ge=0.0)
     auxiliary_loss_weight: float = Field(default=0.0, ge=0.0)
+    momentum_loss: Literal["mse", "huber"] = "mse"
+    momentum_huber_delta: float = Field(default=0.2, gt=0.0)
+    hit_grouping: bool = False
+    hit_grouping_dim: int = Field(default=32, gt=0)
+    hit_grouping_chunk_size: int = Field(default=1024, gt=0)
+    hit_grouping_checkpointing: bool = True
+    hit_grouping_loss_weight: float = Field(default=0.1, ge=0.0)
+    hit_grouping_background_weight: float = Field(default=0.1, gt=0.0)
+    hit_grouping_detector_balanced: bool = False
+    hit_grouping_tracker_particle_balanced: bool = False
+    # Full datasets only: element origin codes (mlpf.data.full_targets.ORIGIN_NAMES) that count as
+    # members of their particle in the grouping loss. None keeps every labelled element (inclusive).
+    # [1] supervises only hits the particle produced itself on its outgoing trajectory.
+    hit_grouping_origins: Optional[List[int]] = None
+    # How elements of a particle with an excluded origin enter the grouping loss: "ignore" (zero
+    # weight) or "background" (supervised as unowned).
+    hit_grouping_excluded_as: Literal["ignore", "background"] = "ignore"
+    tracker_overlap_loss_weight: float = Field(default=0.0, ge=0.0)
+    hit_grouping_sparse: bool = False
+    hit_grouping_topk: int = Field(default=4, gt=0)
+    hit_grouping_temperature: float = Field(default=1.0, gt=0.0)
+    tracker_momentum_readout: bool = False
+    tracker_momentum_max_log_correction: float = Field(default=0.4054651081081644, gt=0.0)
+    tracker_geometry_loss_weight: float = Field(default=0.0, ge=0.0)
+    tracker_curvature_loss_weight: float = Field(default=0.0, ge=0.0)
+    tracker_loss_max_hits: int = Field(default=64, ge=4)
+    tracker_group_readout: bool = False
+    tracker_fit_correction: bool = False
+    tracker_fit_max_log_correction: float = Field(default=0.4054651081081644, gt=0.0)  # log(1.5)
+    tracker_group_magnetic_field: float = Field(default=2.0, gt=0.0)  # tesla; CLD solenoid
+    event_consistency_loss_weight: float = Field(default=0.0, ge=0.0)
     matcher: SetMatcherConfig = Field(default_factory=SetMatcherConfig)
 
     @model_validator(mode="after")
     def validate_query_locality(self):
+        if self.attention_mode == "sectorized" and self.query_init != SetQueryInit.INPUT_CONDITIONED:
+            raise ValueError("set decoder sectorized attention requires query_init='input-conditioned'")
         if self.local_attention_radius is not None and self.query_init != SetQueryInit.INPUT_CONDITIONED:
             raise ValueError("set decoder local_attention_radius requires query_init='input-conditioned'")
+        if self.proposal_mode != "topk" and self.query_init != SetQueryInit.INPUT_CONDITIONED:
+            raise ValueError("set decoder proposal_mode requires query_init='input-conditioned'")
+        if self.use_aggregate_anchors and self.query_init != SetQueryInit.INPUT_CONDITIONED:
+            raise ValueError("set decoder aggregate anchors require query_init='input-conditioned'")
+        if self.hit_grouping and self.query_init != SetQueryInit.INPUT_CONDITIONED:
+            raise ValueError("set decoder hit grouping requires query_init='input-conditioned'")
+        if self.hit_grouping and self.hit_grouping_loss_weight == 0:
+            raise ValueError("set decoder hit grouping requires a positive hit_grouping_loss_weight")
+        if (self.tracker_group_readout or self.hit_grouping_detector_balanced) and not self.hit_grouping:
+            raise ValueError("tracker group readout and detector balancing require hit_grouping")
+        if (self.hit_grouping_tracker_particle_balanced or self.tracker_overlap_loss_weight) and not self.hit_grouping:
+            raise ValueError("tracker particle balancing and overlap loss require hit_grouping")
+        if (self.tracker_geometry_loss_weight or self.tracker_curvature_loss_weight) and not self.hit_grouping:
+            raise ValueError("tracker fit losses require hit_grouping")
+        if (self.hit_grouping_sparse or self.tracker_momentum_readout) and not self.hit_grouping:
+            raise ValueError("sparse association and tracker momentum readout require hit_grouping")
+        if self.hit_grouping_sparse and self.hit_grouping_topk > self.num_slots:
+            raise ValueError("hit_grouping_topk must not exceed num_slots")
+        if (self.hit_grouping_sparse or self.tracker_momentum_readout) and self.tracker_group_readout:
+            raise ValueError("new association/readout cannot be combined with legacy tracker_group_readout")
+        if self.tracker_fit_correction and not self.tracker_group_readout:
+            raise ValueError("tracker_fit_correction requires tracker_group_readout")
         return self
 
 
@@ -912,6 +1353,8 @@ class ModelArchitectureConfig(BaseModel):
     backbone: Optional[BackboneConfig] = None
     hit_feature_engineering: HitFeatureEngineeringConfig = Field(default_factory=HitFeatureEngineeringConfig)
     set_decoder: Optional[SetDecoderConfig] = None
+    input_normalization: bool = False
+    feature_bag: bool = False
 
     # Nested configs
     gnnlsh: Optional[GNNLSHConfig] = None
@@ -938,6 +1381,24 @@ class TaskLossWeights(BaseModel):
         return self
 
 
+class LRFinderConfig(BaseModel):
+    """LR range test (`mlpf/pipeline.py lr-find`): exponential lr ramp, loss recorded per step."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    start_lr: float = Field(default=1e-7, gt=0.0)
+    end_lr: float = Field(default=1e-1, gt=0.0)
+    num_steps: int = Field(default=1000, ge=2)  # ramp length, after the task-weight calibration steps
+    smoothing: float = Field(default=0.98, ge=0.0, lt=1.0)  # EMA factor of the recorded loss
+    divergence_factor: float = Field(default=4.0, gt=1.0)  # stop once the smoothed loss exceeds this x its minimum
+
+    @model_validator(mode="after")
+    def validate_lr_range(self):
+        if self.start_lr >= self.end_lr:
+            raise ValueError("lr_finder.start_lr must be below lr_finder.end_lr")
+        return self
+
+
 class DatasetSample(BaseModel):
     model_config = ConfigDict(extra="forbid")
     version: str
@@ -948,6 +1409,7 @@ class DatasetSample(BaseModel):
 class PhysicalDataset(BaseModel):
     model_config = ConfigDict(extra="forbid")
     batch_size: int = 1
+    weight: Optional[float] = Field(default=None, gt=0.0)
     samples: Dict[str, DatasetSample]
 
 
@@ -959,6 +1421,7 @@ class TestDatasetEntry(BaseModel):
 
 
 _MODEL_DATASET_KEYS = {"architecture", "train_datasets", "validation_datasets", "test_datasets"}
+_DATASET_SECTIONS = ("train_dataset", "valid_dataset", "test_dataset")
 _ACTION_FLAGS = ("train", "test", "compile", "make_plots", "gpus", "load")
 _BACKBONE_TYPES = ("gnnlsh", "attention", "litept", "hept", "heptv2")
 
@@ -973,12 +1436,17 @@ class _PipelineDatasetOverride:
 
 _PIPELINE_DATASETS = {
     "cms": _PipelineDatasetOverride("physical_pu", "cms_pf_ttbar", "3.2.0"),
-    "cld": _PipelineDatasetOverride("physical", "cld_edm_ttbar_pf", "3.3.0", gpu_batch_multiplier=8),
-    "clic": _PipelineDatasetOverride("physical", "clic_edm_ttbar_pf", "3.3.0"),
-    "colliderml": _PipelineDatasetOverride("physical", "colliderml_ttbar_nopu_pf", "1.0.0", gpu_batch_multiplier=8),
-    "maia": _PipelineDatasetOverride("physical", "maia_edm_ttbar_pf", "1.1.0", gpu_batch_multiplier=1),
-    "colliderml_hits": _PipelineDatasetOverride("physical", "colliderml_ttbar_hits", "1.0.0", gpu_batch_multiplier=8),
+    "cld": _PipelineDatasetOverride("physical", "cld_edm_ttbar_pf", "3.4.0", gpu_batch_multiplier=8),
+    "clic": _PipelineDatasetOverride("physical", "clic_edm_ttbar_pf", "3.4.0"),
+    "colliderml": _PipelineDatasetOverride("physical", "colliderml_ttbar_nopu_pf", "1.5.0", gpu_batch_multiplier=8),
+    "maia": _PipelineDatasetOverride("physical", "maia_edm_ttbar_pf", "1.3.0", gpu_batch_multiplier=1),
+    "colliderml_hits": _PipelineDatasetOverride("physical", "colliderml_ttbar_full", "1.0.0"),
+    "cld_hits": _PipelineDatasetOverride("physical", "cld_edm_ttbar_full", "1.0.0"),
 }
+
+
+def _tfds_dir(spec, production_config):
+    return os.path.join(resolve_path(production_config["workspace_dir"], spec), "tfds")
 
 
 def _build_base_config(spec, model_config, production_config):
@@ -993,12 +1461,17 @@ def _build_base_config(spec, model_config, production_config):
     config["model"] = model_config["architecture"]
     config["conv_type"] = config["model"]["type"]
     config["dataset"] = Dataset(model_config.get("dataset", production_config.get("type")))
-    config["data_dir"] = os.path.join(resolve_path(production_config["workspace_dir"], spec), "tfds")
+    # A production of several detectors reads each detector's samples from that detector's production.
+    source_productions = production_config.get("source_productions")
+    if source_productions:
+        config["data_dir"] = {source: _tfds_dir(spec, spec["productions"][name]) for source, name in source_productions.items()}
+    else:
+        config["data_dir"] = _tfds_dir(spec, production_config)
 
     dataset_name = config["dataset"].value
-    config["input_dim"] = len(X_FEATURES[dataset_name])
+    # input_dim and elemtypes_nonzero are derived in MLPFConfig.populate_defaults, which also
+    # accounts for the element kinds selected from general *_full datasets.
     config["num_classes"] = len(CLASS_LABELS[dataset_name])
-    config["elemtypes_nonzero"] = ELEM_TYPES_NONZERO[dataset_name]
     return config, dataset_name
 
 
@@ -1022,10 +1495,12 @@ def _apply_namespace_overrides(config, args, valid_fields):
 
 
 def _apply_extra_arg_overrides(config, extra_args):
+    """Dot-notation overrides, except of the dataset sections: _apply_dataset_overrides applies those once they are built."""
     if not extra_args:
         return
     for key, value in parse_extra_args(extra_args).items():
-        set_nested_dict(config, key, value)
+        if key.split(".", 1)[0] not in _DATASET_SECTIONS:
+            set_nested_dict(config, key, value)
 
     index = 0
     while index < len(extra_args):
@@ -1037,6 +1512,24 @@ def _apply_extra_arg_overrides(config, extra_args):
             index += 1
         else:
             raise ValueError(f"Could not parse extra argument: {arg}")
+
+
+def _apply_dataset_overrides(config, extra_args):
+    """Dot-notation overrides of the dataset sections that _build_dataset_configs built from the model spec
+    (e.g. --train_dataset.clic.physical.batch_size 2, or a sample version). Every key but the last must already exist,
+    so that a misspelled detector, group or sample raises instead of adding a dataset."""
+    if not extra_args:
+        return
+    for key, value in parse_extra_args(extra_args).items():
+        if key.split(".", 1)[0] not in _DATASET_SECTIONS:
+            continue
+        node = config
+        path = key.split(".")[:-1]
+        for depth, name in enumerate(path):
+            if not isinstance(node, dict) or name not in node:
+                raise ValueError(f"--{key}: the model spec defines no {'.'.join(path[: depth + 1])}")
+            node = node[name]
+        set_nested_dict(config, key, value)
 
 
 def _normalize_data_config(config):
@@ -1070,6 +1563,7 @@ def _build_physical_dataset_config(dataset_input, dataset_name, config):
             samples[sample["name"]] = entry
         dataset_config[dataset_name][physical_name] = {
             "batch_size": physical_config.get("batch_size", config.get("batch_size", 1)),
+            "weight": physical_config.get("weight"),
             "samples": samples,
         }
     return dataset_config
@@ -1120,11 +1614,21 @@ def _apply_pipeline_overrides(config, dataset_name):
         config["test_dataset"][override.sample_name]["splits"] = ["10"]
 
 
+class BenchmarkConfig(BaseModel):
+    """Low-overhead per-rank benchmark evidence, independent of TensorBoard."""
+
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool = False
+    sample_interval_seconds: float = Field(default=1.0, ge=0.1, allow_inf_nan=False)
+    warmup_steps: int = Field(default=100, ge=0)
+    gpu_timing_interval: int = Field(default=10, ge=0)
+
+
 class MLPFConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     dataset: Dataset
-    data_dir: str
+    data_dir: str | Dict[str, str]  # One TFDS directory, or {source: directory} for trainings on several detectors (data_dir_for).
     model: ModelArchitectureConfig
     conv_type: ModelType
 
@@ -1147,13 +1651,19 @@ class MLPFConfig(BaseModel):
     # Training parameters
     seed: int = Field(default=12345, ge=0)
     num_steps: int = 100000
-    patience: int = 10000
+    patience: int = Field(default=10000, ge=0, description="Consecutive validation cycles without loss improvement before early stopping")
     checkpoint_freq: int = 10000
     val_freq: int = 10000
+    test_freq: Optional[int] = Field(default=None, gt=0, description="Steps between test inference and plots. Defaults to every validation cycle.")
     num_workers: int = 8
     prefetch_factor: int = 2
     max_open_readers: Optional[int] = 64  # cap on open array_record shard readers per worker; excess are closed to bound FD usage
     gpu_batch_multiplier: int = 1
+    gradient_accumulation_steps: int = Field(default=1, gt=0)
+    # Also use effective-batch normalization when an opted-in job fits in one pass.
+    normalize_effective_batch: bool = False
+    device_microbatch_policy: DeviceMicrobatchPolicy | None = None
+    gpu_requirement: GPURequirement | None = None
     dtype: str = "float32"
     lr: float = 0.0001
     weight_decay: float = 0.01
@@ -1161,26 +1671,38 @@ class MLPFConfig(BaseModel):
     lr_schedule: LRSchedule = LRSchedule.COSINEDECAY
     lr_schedule_config: Dict[str, Any] = Field(default_factory=dict)
     task_loss_weights: TaskLossWeights = Field(default_factory=TaskLossWeights)
+    lr_finder: LRFinderConfig = Field(default_factory=LRFinderConfig)
     pad_to_multiple_elements: Optional[int] = None  # pad the dataset to multiples of this value
-    validation_diagnostics_batches: int = 0  # number of validation batches for optional domain diagnostics; 0 disables extra diagnostics
+    # Element kinds read from general *_full datasets, in element-type order (type = position + 1).
+    # Kinds: track, cluster, hit_tracker, hit_calo. Only used for datasets whose name ends in _full.
+    full_elements: List[str] = Field(default_factory=lambda: ["hit_tracker", "hit_calo"])
+    validation_diagnostics_batches: int = 0  # batches per rank for domain, momentum, and hit-grouping diagnostics; 0 disables extras
+
+    validation_linear_probe: bool = False  # frozen hit-instance ARI and calo continuation probes on diagnostic batches
+    validation_linear_probe_max_events: int = Field(default=16, ge=8)  # per rank; every fourth event is held out
+    validation_particle_metrics: bool = True  # matched-particle metrics (metrics/particle/*) in validation; slow on large (pu200) events
+    validation_particle_metrics_max_events: int = Field(default=128, ge=0)  # per rank, sampled across validation; 0 matches every event
 
     # Flags
     train: bool = False
+    lr_find: bool = False  # run the LR range test instead of the training loop (set by the lr-find command)
     test: bool = False
     compile: bool = False
     make_plots: bool = True
     sort_data: bool = False
-    sampler_mode: DatasetSamplerMode = DatasetSamplerMode.SHARD_CONSECUTIVE
+    sampler_mode: DatasetSamplerMode = DatasetSamplerMode.SHARD_CONSECUTIVE  # use interleaved-shards for groups of several samples
     load: Optional[str] = None  # path to model and optimizer checkpoint to load
     relaxed_load: bool = False  # if enabled, skip layer mismatch and optimizer in loading
+    load_weights_only: bool = False  # load only the model weights from --load; optimizer, LR schedule, RNG, sampler and step start fresh
+    reset_task_loss_weights: bool = False  # with weights-only loading, recalibrate task weights on the fine-tuning data
     sampler_from_scratch: bool = False  # start the sampler from scratch (without resuming the sampler state)
 
     # Logging
     comet: bool = False
     comet_offline: bool = False
     comet_name: str = "particleflow"
-    comet_step_freq: int = 10000
     tensorboard_step_freq: int = 100
+    benchmark: BenchmarkConfig = Field(default_factory=BenchmarkConfig)
 
     raytune: Dict[str, Any] = Field(default_factory=dict)
 
@@ -1192,6 +1714,7 @@ class MLPFConfig(BaseModel):
 
     # Sample limits
     ntrain: Optional[int] = None  # number of training events
+    train_fraction: float = Field(default=1.0, gt=0.0, le=1.0, description="Fraction of each training configuration to keep after sample limits")
     nvalid: Optional[int] = None  # number of validation events, ran at periodic intervals during training
     ntest: Optional[int] = None  # number of testing events, ran at the end of the training
     data_config: Optional[List[str]] = None  # used to limit the data loading to the specified configurations (e.g. config split 1 only)
@@ -1201,6 +1724,12 @@ class MLPFConfig(BaseModel):
 
     @model_validator(mode="after")
     def populate_defaults(self) -> "MLPFConfig":
+        if self.device_microbatch_policy is not None and not self.normalize_effective_batch:
+            raise ValueError("A device microbatch policy requires effective-batch loss normalization")
+        if self.lr_find and (self.normalize_effective_batch or self.gradient_accumulation_steps > 1):
+            raise ValueError("Learning-rate finding does not support effective-batch accumulation")
+        if self.test_freq is not None and (self.val_freq <= 0 or self.test_freq % self.val_freq):
+            raise ValueError("test_freq must be a multiple of a positive val_freq")
         self.conv_type = ModelType(self.model.type)
         if self.model.backbone is None:
             self.model.backbone = BackboneConfig()
@@ -1208,6 +1737,8 @@ class MLPFConfig(BaseModel):
             sub_config = getattr(self.model, self.conv_type.value)
             if sub_config is not None and hasattr(sub_config, "num_convs"):
                 self.model.backbone.num_convs = sub_config.num_convs
+        if self.uses_full_datasets():
+            self._populate_full_defaults()
         if self.dataset.value in X_FEATURES:
             if self.input_dim is None:
                 self.input_dim = len(X_FEATURES[self.dataset.value])
@@ -1216,12 +1747,97 @@ class MLPFConfig(BaseModel):
             if self.elemtypes_nonzero is None:
                 self.elemtypes_nonzero = ELEM_TYPES_NONZERO[self.dataset.value]
         if self.model.output_mode == OutputMode.SET:
-            if self.dataset not in (Dataset.CLD_HITS, Dataset.CLIC_HITS, Dataset.COLLIDERML_HITS):
-                raise ValueError("model.output_mode='set' is currently supported only for the CLD/CLIC/ColliderML hit datasets")
+            if self.dataset not in (
+                Dataset.CLD_HITS,
+                Dataset.CLIC_HITS,
+                Dataset.COLLIDERML_HITS,
+                Dataset.IDEA_HITS,
+                Dataset.ILD_HITS,
+                Dataset.MAIA_HITS,
+            ):
+                raise ValueError("model.output_mode='set' is supported only for the hit datasets (*_hits)")
             if self.model.set_decoder is None:
                 self.model.set_decoder = SetDecoderConfig()
             if self.model.backbone.mode != BackboneMode.SHARED:
                 raise ValueError("model.output_mode='set' currently requires model.backbone.mode='shared'")
+        if self.model.feature_bag:
+            if self.model.input_encoding != InputEncoding.SPLIT:
+                raise ValueError("model.feature_bag requires model.input_encoding='split': the element type is not a feature")
+            if not self.model.input_normalization:
+                raise ValueError("model.feature_bag requires model.input_normalization")
+            unsupported = sorted(
+                name
+                for name, _ in self._samples()
+                if dataset_input_type_id(name) != INPUT_TYPE_IDS["pf"] or SOURCE_LABELS.get(dataset_source_id(name)) not in TRACK_CLUSTER_SOURCES
+            )
+            if unsupported:
+                raise ValueError(f"model.feature_bag supports track/cluster samples of {list(TRACK_CLUSTER_SOURCES)}, not {unsupported}")
+        if self.model.input_normalization:
+            hits = sorted(name for name, _ in self._samples() if dataset_input_type_id(name) != INPUT_TYPE_IDS["pf"])
+            if hits:
+                raise ValueError(f"model.input_normalization supports track/cluster samples, not {hits}")
+            for dataset, version in self.dataset_versions().items():
+                load_stats(dataset, version)
+        if isinstance(self.data_dir, dict):
+            missing = sorted(name for name, _ in self._samples() if SOURCE_LABELS[dataset_source_id(name)] not in self.data_dir)
+            if missing:
+                raise ValueError(f"data_dir has directories for {sorted(self.data_dir)}, but not for the samples {missing}")
+        return self
+
+    def _populate_full_defaults(self):
+        """Input layout of the general *_full datasets, which support only the set output."""
+        if self.model.output_mode != OutputMode.SET:
+            raise ValueError("the general *_full datasets support only model.output_mode='set'")
+        # General *_full datasets: the selected element kinds define the input layout
+        # (element type = position in full_elements + 1, width = widest selected kind).
+        unknown = set(self.full_elements) - set(FULL_ELEMENT_WIDTHS)
+        if not self.full_elements or unknown or len(set(self.full_elements)) != len(self.full_elements):
+            raise ValueError(f"full_elements must be distinct kinds from {sorted(FULL_ELEMENT_WIDTHS)}, got {self.full_elements}")
+        widths = FULL_ELEMENT_WIDTHS_BY_SOURCE.get(self.dataset.value.split("_")[0], FULL_ELEMENT_WIDTHS)
+        if self.input_dim is None:
+            self.input_dim = max(widths[kind] for kind in self.full_elements)
+        if self.elemtypes_nonzero is None:
+            self.elemtypes_nonzero = list(range(1, len(self.full_elements) + 1))
+
+    def data_dir_for(self, sample_name):
+        """TFDS directory of a sample: data_dir, or its detector's entry when data_dir is {source: directory}."""
+        if isinstance(self.data_dir, str):
+            return self.data_dir
+        return self.data_dir[SOURCE_LABELS[dataset_source_id(sample_name)]]
+
+    def uses_full_datasets(self):
+        """True if any train/validation/test sample is a general *_full dataset."""
+        return any(name.endswith("_full") for name, _ in self._samples())
+
+    def _samples(self):
+        """{(name, version)} of the train, validation and test samples."""
+        samples = {(name, entry.version) for name, entry in self.test_dataset.items()}
+        for groups in (self.train_dataset or {}, self.valid_dataset or {}):
+            for by_type in groups.values():
+                for physical in by_type.values():
+                    samples.update((name, sample.version) for name, sample in physical.samples.items())
+        return samples
+
+    def dataset_versions(self):
+        """{dataset: version} of the samples, e.g. {"cld": "3.2.1"}; the samples of a dataset share one version."""
+        versions = {}
+        for name, version in self._samples():
+            dataset = SOURCE_LABELS[dataset_source_id(name)]
+            if version is not None and versions.setdefault(dataset, version) != version:
+                raise ValueError(f"{dataset} samples have versions {versions[dataset]} and {version}")
+        return versions
+
+    @model_validator(mode="after")
+    def validate_dataset_weights(self) -> "MLPFConfig":
+        """Step weights go on every train group of a detector or on none, and never on validation groups."""
+        for detector, groups in (self.train_dataset or {}).items():
+            weights = {name: group.weight for name, group in groups.items()}
+            if len({weight is None for weight in weights.values()}) > 1:
+                raise ValueError(f"set weight on every train_dataset.{detector} group or on none, got {weights}")
+        for detector, groups in (self.valid_dataset or {}).items():
+            weighted = [name for name, group in groups.items() if group.weight is not None]
+            if weighted:
+                raise ValueError(f"weight only applies to train groups, but valid_dataset.{detector} sets it on {weighted}")
         return self
 
     def flatten_config(self, prefix=""):
@@ -1261,14 +1877,13 @@ class MLPFConfig(BaseModel):
         production_config = spec["productions"][production_name]
         config_dict, dataset_name = _build_base_config(spec, model_config, production_config)
         _apply_namespace_overrides(config_dict, args, MLPFConfig.model_fields)
+        config_dict["data_dir"] = parse_data_dir(config_dict["data_dir"])
         _apply_extra_arg_overrides(config_dict, extra_args)
         _normalize_data_config(config_dict)
         _build_dataset_configs(config_dict, model_config, dataset_name)
         # Dataset defaults are generated after ordinary overrides so data_config
-        # can filter splits. Reapply explicit dataset overrides to those defaults.
-        for key, value in parse_extra_args(extra_args or []).items():
-            if key.split(".", 1)[0] in {"train_dataset", "valid_dataset", "test_dataset"}:
-                set_nested_dict(config_dict, key, value)
+        # can filter splits. Validate and apply explicit dataset overrides to those defaults.
+        _apply_dataset_overrides(config_dict, extra_args)
         if getattr(args, "pipeline", False):
             _apply_pipeline_overrides(config_dict, dataset_name)
 

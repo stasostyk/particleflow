@@ -19,8 +19,8 @@ copies or substantial portions of the Software.
 Local modifications in this repository:
 - Batched `[B, S, D]` handling in `HEPTv2Layer.forward`, including mask-aware
   per-event hashing and flattened batch-offset gather indices.
-- CPU fallback for bucket attention when `flex_attention` is unavailable or not
-  used, plus optional shape/debug logging.
+- Dense bucket attention only on CPU; GPU execution requires compiled
+  `flex_attention`, with dynamic bucket counts, or the experimental indexed Triton path.
 - Integration with the MLPF stack through the repo-specific feature layout
   (`eta`, `sin_phi`, `cos_phi` -> eta-phi coordinates).
 - Several `HEPTV2_*` environment switches are preserved from the upstream
@@ -29,20 +29,26 @@ Local modifications in this repository:
 
 import math
 import os
+from typing import NamedTuple
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
-
 
 try:
     from torch.nn.attention.flex_attention import flex_attention as _raw_flex_attention
 
     # The eager flex_attention kernel prints a warning that it "may produce
     # incorrect results" — wrap with torch.compile to get the fused path.
-    flex_attention = torch.compile(_raw_flex_attention, dynamic=False)
+    flex_attention = torch.compile(_raw_flex_attention, dynamic=True, fullgraph=True)
 except ImportError:
     flex_attention = None
+
+try:
+    from torch.nn.attention.flex_attention import AuxRequest as _FlexAuxRequest
+except ImportError:
+    _FlexAuxRequest = None
 
 
 def _env_bool(name, default=False):
@@ -70,6 +76,7 @@ _HEPTV2_COMBINED_UNSORT = _env_bool("HEPTV2_COMBINED_UNSORT", _HEPTV2_DEFAULTS["
 _HEPTV2_MANUAL_HASH_SOFTMAX = _env_bool("HEPTV2_MANUAL_HASH_SOFTMAX", _HEPTV2_DEFAULTS["HEPTV2_MANUAL_HASH_SOFTMAX"])
 _HEPTV2_DIRECT_BUCKET_GATHER = _env_bool("HEPTV2_DIRECT_BUCKET_GATHER", _HEPTV2_DEFAULTS["HEPTV2_DIRECT_BUCKET_GATHER"])
 _HEPTV2_E2LSH_COORDS_EINSUM = _env_bool("HEPTV2_E2LSH_COORDS_EINSUM", _HEPTV2_DEFAULTS["HEPTV2_E2LSH_COORDS_EINSUM"])
+_HEPTV2_INDEXED_BUCKET_ATTENTION = _env_bool("HEPTV2_INDEXED_BUCKET_ATTENTION")
 _HEPTV2_DEBUG_SHAPES = _env_bool("HEPTV2_DEBUG_SHAPES", _HEPTV2_DEFAULTS["HEPTV2_DEBUG_SHAPES"])
 
 
@@ -171,6 +178,16 @@ def fixed_point_coordinates(features):
     return torch.stack((eta, phi), dim=-1)
 
 
+def float_coordinates(features, fixed_coords):
+    if fixed_coords is not None:
+        return fixed_coords.to(torch.float32) / HASH_COORD_SCALE
+    eta = features[..., 2:3].float()
+    sin_phi = features[..., 3:4].float()
+    cos_phi = features[..., 4:5].float()
+    cos_phi = torch.where((sin_phi == 0) & (cos_phi == 0), torch.ones_like(cos_phi), cos_phi)
+    return torch.cat((eta, torch.atan2(sin_phi, cos_phi)), dim=-1)
+
+
 def fixed_point_projection(alpha, coords):
     """Project two integer coordinates without a floating-point GEMM."""
     coeff = torch.round(alpha.float().clamp(-16, 16) * HASH_COEFF_SCALE).to(torch.int64)
@@ -219,8 +236,12 @@ def stable_argsort(values):
     return torch.argsort(values, dim=-1, stable=True)
 
 
-def quantile_partition(sorted_indices, num_regions, deterministic=True):
+def quantile_partition(sorted_indices, num_regions, deterministic=True, *, event_widths=None):
     total_elements = sorted_indices.shape[-1]
+    if sorted_indices.dim() == 2:
+        num_regions = num_regions.unsqueeze(1)
+    if event_widths is not None:
+        total_elements = event_widths.reshape(1, -1, 1)
     if deterministic:
         thirds = torch.round(num_regions * 3).to(torch.int64)
         region_size = torch.div(total_elements * 3 + thirds - 1, thirds, rounding_mode="trunc")
@@ -230,8 +251,6 @@ def quantile_partition(sorted_indices, num_regions, deterministic=True):
     # Selecting floor(rank / region_size) from a precomputed table is exactly
     # floor(inverse_rank / region_size). Compute it directly to avoid a large
     # broadcasted GatherElements and its intermediate table.
-    if sorted_indices.dim() == 2:
-        return torch.div(inverse_indices.unsqueeze(0), region_size.unsqueeze(1), rounding_mode="trunc" if deterministic else "floor") + 1
     return torch.div(inverse_indices.unsqueeze(0), region_size, rounding_mode="trunc" if deterministic else "floor") + 1
 
 
@@ -249,7 +268,9 @@ def get_regions(num_regions, num_or_hashes, num_heads, num_and_hashes=2):
 
 
 def invert_permutation(perm: torch.Tensor) -> torch.Tensor:
-    if os.environ.get("HEPTV2_SCATTER_INVERT_PERM", "0").lower() in {"1", "true", "yes", "on"}:
+    # Inverting a permutation needs no sort. In ONNX, scatter also avoids
+    # MIGraphX TopK kernel limits for flattened multi-event sequences.
+    if torch.onnx.is_in_onnx_export() or os.environ.get("HEPTV2_SCATTER_INVERT_PERM", "0").lower() in {"1", "true", "yes", "on"}:
         arange = torch.arange(perm.shape[-1], device=perm.device, dtype=perm.dtype).expand_as(perm)
         return torch.zeros_like(perm).scatter(-1, perm, arange)
     if os.environ.get("HEPTV2_FAST_INVERT_PERM", "0").lower() in {"1", "true", "yes", "on"}:
@@ -306,20 +327,47 @@ def unsort_from_buckets(s_x, perm_inverse):
     return batched_index_select(b_x, perm_inverse)
 
 
-def qkv_res(s_query, s_key, s_value):
-    if flex_attention is not None and s_query.is_cuda and s_query.shape[-1] >= 16 and s_value.shape[-1] >= 16:
-        try:
-            t_query = rearrange(s_query, "c h nbuckets b d -> (c h) nbuckets b d").contiguous()
-            t_key = rearrange(s_key, "c h nbuckets b d -> (c h) nbuckets b d").contiguous()
-            t_value = rearrange(s_value, "c h nbuckets b d -> (c h) nbuckets b d").contiguous()
-            out, lse = flex_attention(t_query, t_key, t_value, return_lse=True)
-            out = rearrange(out, "(c h) nbuckets b d -> c h nbuckets b d", h=s_query.shape[1])
-            lse = rearrange(lse, "(c h) nbuckets b -> c h nbuckets b 1", h=s_query.shape[1])
-            return lse, out
-        except Exception:
-            pass
+def qkv_res(s_query, s_key, s_value, *, attention_format=None):
+    if torch.onnx.is_in_onnx_export() and attention_format is not None:
+        from mlpf.model.onnx_attention import export_attention
 
-    # Fallback scaled dot-product attention
+        # FlexAttention returns FP32 log-sum-exp alongside its BF16 output.
+        # Standard ONNX Attention has no LSE output, so retain a separate
+        # FP32 reduction branch. Its cost is included in runtime comparisons.
+        with torch.autocast(s_query.device.type, enabled=False):
+            scores = torch.matmul(s_query.float(), s_key.float().transpose(-1, -2)) / math.sqrt(s_query.shape[-1])
+            lse = torch.logsumexp(scores, dim=-1, keepdim=True)
+        t_query, t_key, t_value = [rearrange(t, "c h n b d -> (c n) h b d") for t in (s_query, s_key, s_value)]
+        valid = torch.ones_like(t_key[:, 0, :, 0], dtype=torch.bool)
+        out = export_attention(t_query, t_key, t_value, valid, attention_format=attention_format, head_dim=s_query.shape[-1])
+        return lse, rearrange(out, "(c n) h b d -> c h n b d", c=s_query.shape[0])
+    if s_query.is_cuda:
+        if flex_attention is None:
+            raise RuntimeError("HEPTv2 GPU attention requires compiled flex_attention; dense fallback is disabled")
+        # Bucket count varies with event length. Put it in the dynamic batch
+        # dimension, keeping the model's head count static for flex_attention.
+        # Treating buckets as heads specializes each sequence length and can
+        # exhaust Dynamo's recompilation limit during training.
+        t_query = rearrange(s_query, "c h n b d -> (c n) h b d").contiguous()
+        t_key = rearrange(s_key, "c h n b d -> (c n) h b d").contiguous()
+        t_value = rearrange(s_value, "c h n b d -> (c n) h b d").contiguous()
+        try:
+            if _FlexAuxRequest is not None:
+                out, auxiliary = flex_attention(t_query, t_key, t_value, return_aux=_FlexAuxRequest(lse=True))
+                lse = auxiliary.lse
+            else:
+                out, lse = flex_attention(t_query, t_key, t_value, return_lse=True)
+        except Exception as error:
+            raise RuntimeError(
+                f"HEPTv2 fused bucket attention failed for shape={tuple(t_query.shape)}, "
+                f"dtype={t_query.dtype}, torch={torch.__version__}, HIP={torch.version.hip}; "
+                "dense GPU fallback is disabled"
+            ) from error
+        out = rearrange(out, "(c n) h b d -> c h n b d", c=s_query.shape[0])
+        lse = rearrange(lse, "(c n) h b -> c h n b 1", c=s_query.shape[0])
+        return lse, out
+
+    # CPU reference scaled dot-product attention
     # s_query shape: [c, h, nbuckets, bucketsz, d]
     # s_key shape: [c, h, nbuckets, bucketsz, d]
     d = s_query.shape[-1]
@@ -354,6 +402,60 @@ def get_geo_shift_single(regions_h, hash_shift, region_indices, num_or_hashes):
         return rearrange(hash_shift_phi + hash_shift_eta, "(c h) n -> c h n", c=num_or_hashes)
 
 
+class HEPTv2PaddingLayout(NamedTuple):
+    # Original token indices for all buckets that contain at least one valid token.
+    active_tokens: torch.Tensor
+    # Original indices and packed indices of valid tokens within those buckets.
+    valid_tokens: torch.Tensor
+    valid_lanes: torch.Tensor
+    # Slots in the release's sorted layout and the map from dense to packed tokens.
+    occupied_slots: torch.Tensor
+    token_to_lane: torch.Tensor
+
+
+def block_aligned_widths(lengths, block_size):
+    return ((lengths + block_size - 1) // block_size) * block_size
+
+
+def _valid_hash_span(hashes, invalid, deterministic):
+    """Find per-event extrema without letting masked coordinates enlarge the span."""
+    bounds = torch.iinfo(hashes.dtype) if deterministic else torch.finfo(hashes.dtype)
+    highest = hashes.masked_fill(invalid, bounds.min).amax(-1, keepdim=True)
+    lowest = hashes.masked_fill(invalid, bounds.max).amin(-1, keepdim=True)
+    nonempty = (~invalid).any(-1, keepdim=True)
+    # Avoid subtracting opposite int64 sentinels for an entirely masked event.
+    highest = torch.where(nonempty, highest, 0)
+    lowest = torch.where(nonempty, lowest, 0)
+    return highest - lowest + int(deterministic)
+
+
+def heptv2_padding_layout(mask, block_size):
+    """Build a shared packed layout within the original bucket boundaries."""
+    batch_size, width = mask.shape
+    if width % block_size != 0 or batch_size == 0:
+        return None
+
+    valid = mask.bool()
+    valid_tokens = valid.flatten().nonzero().squeeze(-1)
+    if valid_tokens.numel() in (0, valid.numel()):
+        return None
+
+    lengths = valid.sum(dim=-1)
+    occupied_width = block_aligned_widths(lengths, block_size)
+
+    # Stable hashing puts masked tokens at the end in their original order. The
+    # first masked tokens can still affect valid outputs from the final bucket.
+    padding = ~valid
+    active = valid | (padding.cumsum(dim=-1) <= (occupied_width - lengths)[:, None])
+    active = active.flatten()
+    active_tokens = active.nonzero().squeeze(-1)
+    token_to_lane = active.cumsum(dim=0) - 1
+    valid_lanes = token_to_lane.index_select(0, valid_tokens)
+    slots = torch.arange(width, device=mask.device) < occupied_width[:, None]
+    occupied_slots = slots.flatten().nonzero().squeeze(-1)
+    return HEPTv2PaddingLayout(active_tokens, valid_tokens, valid_lanes, occupied_slots, token_to_lane)
+
+
 class HEPTv2Attention(nn.Module):
     def __init__(self, hash_dim, **kwargs):
         super().__init__()
@@ -366,6 +468,8 @@ class HEPTv2Attention(nn.Module):
         self.block_size = kwargs.get("block_size", 100)
         self.n_hashes = kwargs.get("n_hashes", 3)
         self.num_w_per_dist = kwargs.get("num_w_per_dist", 10)
+        self.onnx_attention_format = None
+        self.onnx_attention_dtype = None
         self.e2lsh = E2LSH(n_hashes=self.n_hashes, n_heads=self.num_heads, dim=hash_dim)
         self.e2lsh_new = E2LSH(n_hashes=self.n_hashes, n_heads=self.num_heads, dim=2)
 
@@ -378,13 +482,9 @@ class HEPTv2Attention(nn.Module):
         key = key.view(-1, self.num_heads, self.dim_per_head)
         value = value.view(-1, self.num_heads, self.dim_per_head)
 
-        q_hat = rearrange(query, "n h d -> h n d")
-        k_hat = rearrange(key, "n h d -> h n d")
-        value = rearrange(value, "n h d -> h n d")
-
         valid_mask = kwargs.get("valid_mask")
         if valid_mask is None:
-            valid_mask = torch.ones(q_hat.shape[1], dtype=torch.bool, device=q_hat.device)
+            valid_mask = torch.ones(query.shape[0], dtype=torch.bool, device=query.device)
         else:
             valid_mask = valid_mask.bool()
         coords2 = kwargs["coords"][..., :2]
@@ -417,16 +517,12 @@ class HEPTv2Attention(nn.Module):
 
                 if is_batched:
                     hashed = hashed_flat.view(active_hashes, self.num_heads, B, S)
-                    max_v = hashed.max(-1, keepdim=True).values
-                    min_v = hashed.min(-1, keepdim=True).values
-                    hash_shift = max_v - min_v + int(self.deterministic_hashing)
+                    invalid_expanded = invalid.view(1, 1, B, S)
+                    hash_shift = _valid_hash_span(hashed, invalid_expanded, self.deterministic_hashing)
                     hash_shift = rearrange(hash_shift, "c h b d -> (c h) b d")
-                    invalid_expanded = invalid.view(1, 1, B, S).expand(active_hashes, self.num_heads, -1, -1)
                 else:
                     hashed = hashed_flat
-                    max_v = hashed.max(-1, keepdim=True).values
-                    min_v = hashed.min(-1, keepdim=True).values
-                    hash_shift = max_v - min_v + int(self.deterministic_hashing)
+                    hash_shift = _valid_hash_span(hashed, invalid, self.deterministic_hashing)
                     hash_shift = rearrange(hash_shift, "c h d -> (c h) d")
 
                 regions_h = kwargs["regions_h"].float()[:, :active_width]
@@ -447,16 +543,12 @@ class HEPTv2Attention(nn.Module):
 
             if is_batched:
                 hashed = hashed_flat.view(active_hashes, self.num_heads, B, S)
-                max_v = hashed.max(-1, keepdim=True).values
-                min_v = hashed.min(-1, keepdim=True).values
-                hash_shift = max_v - min_v
+                invalid_expanded = invalid.view(1, 1, B, S)
+                hash_shift = _valid_hash_span(hashed, invalid_expanded, deterministic=False)
                 hash_shift = rearrange(hash_shift, "c h b d -> (c h) b d")
-                invalid_expanded = invalid.view(1, 1, B, S).expand(active_hashes, self.num_heads, -1, -1)
             else:
                 hashed = hashed_flat
-                max_v = hashed.max(-1, keepdim=True).values
-                min_v = hashed.min(-1, keepdim=True).values
-                hash_shift = max_v - min_v
+                hash_shift = _valid_hash_span(hashed, invalid, deterministic=False)
                 hash_shift = rearrange(hash_shift, "c h d -> (c h) d")
 
             regions_h = kwargs["regions_h"][:, :active_width]
@@ -473,21 +565,46 @@ class HEPTv2Attention(nn.Module):
             batch_offsets = torch.arange(B, device=positions.device).view(1, 1, B, 1) * S
             positions = (positions + batch_offsets).view(active_hashes, self.num_heads, B * S)
 
+        padding_layout = kwargs.get("padding_layout")
+        if padding_layout is not None:
+            # Keep the event-local quantile regions and bucket boundaries.
+            # Only gather the positions of buckets that have a valid query.
+            positions = padding_layout.token_to_lane[positions.index_select(-1, padding_layout.occupied_slots)]
+
         _debug_shape("HEPTv2Attention hash positions", positions)
-        s_query, s_key, s_value = sort_qkv_to_buckets(q_hat, k_hat, value, positions, self.block_size)
-        _debug_shape("HEPTv2Attention buckets s_query", s_query)
+        if (
+            _HEPTV2_INDEXED_BUCKET_ATTENTION
+            and query.is_cuda
+            and torch.version.hip is None
+            and query.dtype == key.dtype == value.dtype == torch.bfloat16
+            and torch.cuda.get_device_capability(query.device)[0] >= 8
+            and self.block_size == 128
+            and self.dim_per_head == 16
+            and not torch.onnx.is_in_onnx_export()
+        ):
+            from mlpf.model.heptv2_indexed import indexed_bucket_attention
 
-        denom, so = qkv_res(s_query, s_key, s_value)
-        q_rev_positions = invert_permutation(positions)
-
-        if _HEPTV2_COMBINED_UNSORT:
-            combined = torch.cat([so, denom], dim=-1)
-            combined = unsort_from_buckets(combined, q_rev_positions)
-            o = combined[..., : self.dim_per_head]
-            logits = combined[..., self.dim_per_head :]
+            logits, o = indexed_bucket_attention(query, key, value, positions, self.block_size)
         else:
-            o = unsort_from_buckets(so, q_rev_positions)
-            logits = unsort_from_buckets(denom, q_rev_positions)
+            q_hat = rearrange(query, "n h d -> h n d")
+            k_hat = rearrange(key, "n h d -> h n d")
+            v_hat = rearrange(value, "n h d -> h n d")
+            s_query, s_key, s_value = sort_qkv_to_buckets(q_hat, k_hat, v_hat, positions, self.block_size)
+            _debug_shape("HEPTv2Attention buckets s_query", s_query)
+
+            if torch.onnx.is_in_onnx_export() and self.onnx_attention_dtype is not None:
+                s_query, s_key, s_value = (t.to(self.onnx_attention_dtype) for t in (s_query, s_key, s_value))
+            denom, so = qkv_res(s_query, s_key, s_value, attention_format=self.onnx_attention_format)
+            q_rev_positions = invert_permutation(positions)
+
+            if _HEPTV2_COMBINED_UNSORT:
+                combined = torch.cat([so, denom], dim=-1)
+                combined = unsort_from_buckets(combined, q_rev_positions)
+                o = combined[..., : self.dim_per_head]
+                logits = combined[..., self.dim_per_head :]
+            else:
+                o = unsort_from_buckets(so, q_rev_positions)
+                logits = unsort_from_buckets(denom, q_rev_positions)
 
         if _HEPTV2_MANUAL_HASH_SOFTMAX:
             weights = torch.exp(logits - logits.max(dim=0, keepdim=True).values)
@@ -580,7 +697,7 @@ class HEPTv2Layer(nn.Module):
             f"n_hashes={self.n_hashes}, num_regions={self.num_regions}, num_w_per_dist={self.num_w_per_dist}"
         )
 
-    def forward(self, x, mask, X_features, return_attn=False):
+    def forward(self, x, mask, X_features, return_attn=False, *, fixed_coords=None, padding_layout=None, shared_position_embedding=None):
         _debug_shape("HEPTv2Layer in x", x)
         if mask is not None:
             _debug_shape("HEPTv2Layer in mask", mask)
@@ -592,20 +709,14 @@ class HEPTv2Layer(nn.Module):
         if mask is not None:
             x = x * mask_
 
-        if self.deterministic_hashing:
-            fixed_coords = fixed_point_coordinates(X_features)
-            coords = fixed_coords.to(torch.float32) / HASH_COORD_SCALE
-            sort_coords = fixed_coords
-            padding_key = HASH_PADDING_KEY
-        else:
+        if not self.deterministic_hashing:
             fixed_coords = None
-            eta = X_features[..., 2:3].float()
-            sin_phi = X_features[..., 3:4].float()
-            cos_phi = X_features[..., 4:5].float()
-            cos_phi = torch.where((sin_phi == 0) & (cos_phi == 0), torch.ones_like(cos_phi), cos_phi)
-            coords = torch.cat((eta, torch.atan2(sin_phi, cos_phi)), dim=-1)
-            sort_coords = coords
-            padding_key = torch.finfo(coords.dtype).max
+        elif fixed_coords is None:
+            fixed_coords = fixed_point_coordinates(X_features)
+
+        coords = float_coordinates(X_features, fixed_coords)
+        sort_coords = fixed_coords if self.deterministic_hashing else coords
+        padding_key = HASH_PADDING_KEY if self.deterministic_hashing else torch.finfo(coords.dtype).max
 
         x_flat = x.view(B * S, D)
         coords_flat = coords.view(B * S, 2)
@@ -629,16 +740,27 @@ class HEPTv2Layer(nn.Module):
             sorted_eta_idx = stable_argsort(coords_for_sort[..., 0])
             sorted_phi_idx = stable_argsort(coords_for_sort[..., 1])
             regions_h = rearrange(self.regions, "c a h -> a (c h)")
-            region_indices_eta = quantile_partition(sorted_eta_idx, regions_h[0][:, None], self.deterministic_hashing)
-            region_indices_phi = quantile_partition(sorted_phi_idx, regions_h[1][:, None], self.deterministic_hashing)
+            # Use the width each event would have in its own block-padded
+            # microbatch. The longest peer must not change its spatial regions.
+            event_widths = block_aligned_widths(valid_mask.bool().sum(dim=-1), self.block_size).clamp_min(1)
+            region_indices_eta = quantile_partition(
+                sorted_eta_idx, regions_h[0][:, None], self.deterministic_hashing, event_widths=event_widths
+            )
+            region_indices_phi = quantile_partition(
+                sorted_phi_idx, regions_h[1][:, None], self.deterministic_hashing, event_widths=event_widths
+            )
             region_indices = [region_indices_eta, region_indices_phi]
 
+        if padding_layout is not None:
+            x_flat = x_flat.index_select(0, padding_layout.active_tokens)
+            coords_flat = coords_flat.index_select(0, padding_layout.active_tokens)
+
         # Positional embedding
-        if self.pe_func is not None:
-            pe_flat = self.pe_func(coords_flat)
-            x_pe = x_flat + pe_flat
+        if shared_position_embedding is not None:
+            x_pe = x_flat + shared_position_embedding
+        elif self.pe_func is not None:
+            x_pe = x_flat + self.pe_func(coords_flat)
         else:
-            pe_flat = None
             x_pe = x_flat
 
         x_normed = self.norm1(x_pe)
@@ -666,14 +788,20 @@ class HEPTv2Layer(nn.Module):
             region_indices=region_indices,
             raw_size=raw_size,
             valid_mask=valid_mask,
+            padding_layout=padding_layout,
         )
 
-        attn_out = attn_out.view(B, S, D)
+        if padding_layout is not None:
+            x_flat = x_flat.index_select(0, padding_layout.valid_lanes)
+            attn_out = attn_out.index_select(0, padding_layout.valid_lanes)
 
         # Residual + MLP (FNN)
-        x_flat_pe = x_flat + self.dropout(attn_out.view(B * S, D))
+        x_flat_pe = x_flat + self.dropout(attn_out)
         ff_out = self.ff(self.norm2(x_flat_pe))
         x_out = x_flat_pe + self.dropout(ff_out)
+
+        if padding_layout is not None:
+            x_out = x_out.new_zeros((B * S, D)).index_copy_(0, padding_layout.valid_tokens, x_out)
 
         x_out = x_out.view(B, S, D)
 
