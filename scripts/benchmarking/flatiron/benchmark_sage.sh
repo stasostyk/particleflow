@@ -36,11 +36,12 @@ nvidia-smi
 RUN="$HOME/colliderml_pu200_pyg-colliderml-pu200-v1_colliderml_20261013_063020_713942"
 CKPT="$RUN/checkpoints/checkpoint-40000.pth"
 KWRGS="$RUN/model_kwargs.pkl"
-DATA_DIR="$HOME/ceph"
-DATASET="colliderml_ttbar_pu200_pf/3:1.1.0"
+DATA_DIR="${DATA_DIR:-$HOME/ceph}"
+DATASET="${DATASET:-colliderml_ttbar_pu200_pf/3:1.1.0}"
+SPLIT="${SPLIT:-test}"
 
 GPU_TAG=$(nvidia-smi --query-gpu=name --format=csv,noheader | head -n1 | tr -cs 'A-Za-z0-9' '_' | sed 's/_$//')
-OUTDIR="sage_vs_flash_${GPU_TAG}"
+OUTDIR="${OUTDIR:-sage_vs_flash_${GPU_TAG}}"
 
 # Per-arch SageAttention build from install_sage.sh (e.g. envs/sage/sm80, sm90).
 SM=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n1 | tr -d '.[:space:]')
@@ -68,15 +69,15 @@ uv run --project envs/ort-gpu --no-sync python scripts/benchmarking/benchmark.py
     --checkpoint $CKPT \
     --data-dir $DATA_DIR \
     --dataset $DATASET \
-    --split test \
-    --num-events 50 \
+    --split $SPLIT \
+    --num-events ${NUM_EVENTS:-50} \
     --outdir $OUTDIR \
     --model-kwargs $KWRGS \
     --allow-partial-state \
     --warmup-iters 3 \
     --pdf \
     --repeats 10 \
-    --batch-sizes 1 2 4 \
+    --batch-sizes ${BATCH_SIZES:-1 2 4} \
     --pad-bin-size 8 \
     --compile-mode default \
     --warmup-seq-len 20000 \
@@ -87,8 +88,8 @@ uv run --project envs/ort-gpu --no-sync python scripts/benchmarking/benchmark_ph
     --checkpoint $CKPT \
     --data-dir $DATA_DIR \
     --dataset $DATASET \
-    --split test \
-    --num-events 500 \
+    --split $SPLIT \
+    --num-events ${PHYS_EVENTS:-500} \
     --outdir $OUTDIR \
     --model-kwargs $KWRGS \
     --allow-partial-state \
