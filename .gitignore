@@ -48,6 +48,10 @@ pixi.lock
 uv.lock
 !envs/empireai-gh200/uv.lock
 
+# Per-GPU source builds (scripts/benchmarking/*/install_*.sh)
+envs/fa2/
+envs/sage/
+
 baselines
 
 tensorflow_datasets

@@ -44,7 +44,7 @@ dependencies = [
 [dependency-groups]
 dev = ["pytest", "ruff"]
 # FlashAttention 3 benchmarks (scripts/benchmarking); not needed for training.
-fa3 = ["flash-attn-3==3.0.1"]
+fa3 = ["flash-attn-3==3.0.1", "nvidia-ml-py"]
 
 [tool.uv]
 package = false
