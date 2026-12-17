@@ -45,6 +45,7 @@ MIB = 1024 * 1024
 
 
 HEADS = {"id": 1, "momentum": 2, "pu": 3}
+FP8_DTYPE = "float8_e4m3fn"
 # Set by build_model: True for OutputMode.SET models (one output row per decoder
 # slot, not per input element). Slot-wise errors are then raw, slot-aligned
 # differences; the permutation-invariant physics comparison is the real test.
@@ -192,7 +193,9 @@ def build_model(config: Any, state: dict, variant: Variant, device: torch.device
     SET_OUTPUT = getattr(model, "output_mode", None) == OutputMode.SET
     if SET_OUTPUT:
         import set_decoder_attention
-        set_decoder_attention.install(spec.kernel_dtype if spec.backend is not None else None)
+        # PyTorch's varlen kernel has no FP8 path: FP8 backbones keep the set decoder in FP16.
+        decoder_dtype = "float16" if spec.kernel_dtype == FP8_DTYPE else spec.kernel_dtype
+        set_decoder_attention.install(decoder_dtype if spec.backend is not None else None)
     training_only = {
         "task_loss_weighter.weights", "task_loss_weighter.loss_sums",
         "task_loss_weighter.calibration_count",
@@ -447,6 +450,59 @@ def forward(model: torch.nn.Module, variant: Variant, x: torch.Tensor,
     if not isinstance(out, (tuple, list)) or len(out) < 4:
         raise TypeError("MLPF must return at least (bid, id, momentum, pu)")
     return tuple(out)
+
+
+FP8_CALIBRATION_EVENTS = 32   # Dataset events used to calibrate static FP8 scales
+FP8_CALIBRATION_MARGIN = 1.0  # Scale headroom: >1 leaves room for unseen larger values
+
+
+def prepare_fp8(model, variant: Variant, calibration_inputs, device) -> dict | None:
+    """Untimed FP8 setup before verification/compilation; no-op for other dtypes.
+
+    1. Optionally fold a per-head Hadamard rotation into the projection weights.
+    2. For fp8_scaling == "static", run eager forwards on `calibration_inputs`
+       (iterable of CUDA (x, mask) pairs) and freeze per-layer, per-head scales.
+    Must run on the EAGER model, before torch.compile.
+    """
+    spec = variant.attention
+    if spec.kernel_dtype != FP8_DTYPE:
+        return None
+    from attention_backends import (apply_hadamard_rotation, calibrate_fp8_scales,
+                                    fold_fp8_v_centering, fp8_attention_layers)
+    report: dict[str, Any] = {"scaling": spec.fp8_scaling, "hadamard": spec.fp8_hadamard,
+                              "kv_chunk": spec.fp8_kv_chunk, "v_center": spec.fp8_v_center}
+    options = {"kv_chunk": spec.fp8_kv_chunk,
+               "v_center": "dynamic" if spec.fp8_v_center == "dynamic" else "none"}
+    for mha in fp8_attention_layers(model):
+        mha.attention_fp8_options = options
+    if spec.fp8_hadamard:
+        report["rotated_layers"] = apply_hadamard_rotation(model)
+    # Materialised once: static V-centering and scale calibration both iterate it.
+    calibration_inputs = list(calibration_inputs) if (
+        spec.fp8_scaling == "static" or spec.fp8_v_center == "static") else ()
+    seen = 0
+
+    def run():
+        nonlocal seen
+        seen = 0
+        with torch.inference_mode():
+            for x, mask in calibration_inputs:
+                forward(model, variant, x, mask)
+                seen += 1
+        torch.cuda.synchronize(device)
+
+    if spec.fp8_v_center == "static":
+        # Before the scales: those are then calibrated on the centred V.
+        report["v_centering"] = fold_fp8_v_centering(model, run)
+    if spec.fp8_scaling == "static":
+        report["calibration"] = calibrate_fp8_scales(model, run, FP8_CALIBRATION_MARGIN)
+        report["calibration_events"] = seen
+    print(f"  FP8 setup: scaling={spec.fp8_scaling}, hadamard={spec.fp8_hadamard}"
+          + (f", rotated {report['rotated_layers']} layers" if spec.fp8_hadamard else "")
+          + (f", calibrated {report['calibration']['layers']} layers on "
+             f"{report['calibration_events']} events" if spec.fp8_scaling == "static" else ""),
+          flush=True)
+    return report
 
 
 def load_events(settings: dict[str, Any], feature_dim: int, config: Any = None) -> list[torch.Tensor]:
@@ -1262,6 +1318,15 @@ def run_job(job: dict[str, Any], variant_name: str, output: Path):
                         if variant.attention.backend is not None else
                         {"status": "fp32_efficient", "native_varlen": False})
     model = build_model(config, state, variant, device, settings["allow_partial_state"])
+    fp8_preparation = None
+    if variant.attention.kernel_dtype == FP8_DTYPE:
+        # Calibrates on the first dataset events (also part of the evaluation set).
+        calibration = host_batches(
+            make_batches(events[:FP8_CALIBRATION_EVENTS], 1, multiple, settings["fixed_seq_len"]),
+            variant, False)
+        fp8_preparation = prepare_fp8(model, variant,
+                                      (to_gpu(batch, device, False) for batch in calibration),
+                                      device)
     parameter_validation = verify_fp32_parameters(model, variant)
     event_isolation_validation = verify_external_kernel_event_isolation(
         variant, device, int(config.model.attention.num_heads),
@@ -1314,6 +1379,7 @@ def run_job(job: dict[str, Any], variant_name: str, output: Path):
         "fp32_execution_validation": dtype_validation,
         "event_isolation_validation": event_isolation_validation,
         "kernel_accuracy_validation": kernel_accuracy_validation,
+        "fp8_preparation": fp8_preparation,
         "compiled": compiled, "compile_mode": compile_mode if compiled else None,
         "compile_dynamic": settings.get("compile_dynamic", "auto") if compiled else None,
         "pad_multiple": multiple,

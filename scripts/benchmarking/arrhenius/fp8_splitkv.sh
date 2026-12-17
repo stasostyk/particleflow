@@ -1,0 +1,26 @@
+#!/bin/bash
+
+#SBATCH --job-name=fp8_diag
+#SBATCH --partition=gpu
+#SBATCH --account=ehpc-ben-2026b12-038-gpu
+#SBATCH --time=00:45:00
+#SBATCH --nodes=1
+#SBATCH --ntasks-per-node=1
+#SBATCH --cpus-per-task=4
+#SBATCH --gres=gpu:1
+#SBATCH --mem=32G
+#SBATCH --output=logs_slurm/log_%x_%j.out
+#SBATCH --error=logs_slurm/log_%x_%j.err
+
+set -euo pipefail
+
+source scripts/benchmarking/arrhenius/environment.sh
+
+CKPT="/nobackup/proj/disk/ehpc-ben-2026b12-038/shared/colliderml/checkpoint-40000.pth"
+KWRGS="/nobackup/proj/disk/ehpc-ben-2026b12-038/shared/colliderml/model_kwargs.pkl"
+DATA_DIR="/nobackup/proj/disk/ehpc-ben-2026b12-038/shared/"
+
+python -u scripts/benchmarking/fp8_splitkv_check.py \
+    --checkpoint "$CKPT" --model-kwargs "$KWRGS" --data-dir "$DATA_DIR" \
+    --dataset dataset --split test --load-events 200 --real-events 4 \
+    --out fp8_study/splitkv.json "$@"

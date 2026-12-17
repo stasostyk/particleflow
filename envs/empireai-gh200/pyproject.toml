@@ -43,6 +43,8 @@ dependencies = [
 
 [dependency-groups]
 dev = ["pytest", "ruff"]
+# FlashAttention 3 benchmarks (scripts/benchmarking); not needed for training.
+fa3 = ["flash-attn-3==3.0.1"]
 
 [tool.uv]
 package = false
@@ -50,6 +52,7 @@ environments = ["sys_platform == 'linux' and platform_machine == 'aarch64'"]
 
 [tool.uv.sources]
 torch = { index = "pytorch-cu128" }
+flash-attn-3 = { index = "pytorch-cu128" }
 
 [[tool.uv.index]]
 name = "pytorch-cu128"
