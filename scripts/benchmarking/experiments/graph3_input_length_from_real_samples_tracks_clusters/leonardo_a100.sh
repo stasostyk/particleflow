@@ -5,7 +5,7 @@
 #SBATCH --job-name=graph3_leonardo_a100
 #SBATCH --partition=boost_usr_prod
 #SBATCH --account=try26_CERN
-#SBATCH --time=6:00:00
+#SBATCH --time=3:00:00
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1
 #SBATCH --cpus-per-task=8

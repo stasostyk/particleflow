@@ -5,7 +5,7 @@
 #SBATCH --job-name=graph3_arrhenius_gh200
 #SBATCH --partition=gpu
 #SBATCH --account=ehpc-ben-2026b12-038-gpu
-#SBATCH --time=6:00:00
+#SBATCH --time=3:00:00
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1
 #SBATCH --cpus-per-task=8

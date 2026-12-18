@@ -5,7 +5,7 @@
 #SBATCH --job-name=graph4_flatiron_a100
 #SBATCH --partition=gpu
 #SBATCH --constraint=a100-80gb
-#SBATCH --time=16:00:00
+#SBATCH --time=10:00:00
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1
 #SBATCH --cpus-per-task=8
