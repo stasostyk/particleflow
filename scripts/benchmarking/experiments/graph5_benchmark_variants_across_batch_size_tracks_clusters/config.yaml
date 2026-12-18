@@ -18,11 +18,13 @@ attention:
     - sage_attention_varlen_fp16        # Sage varlen (INT8 QK per block, FP16 PV), one call per batch
   flatiron_a100: *a100
   flatiron_h100: &hopper
+    - flash_attention_2_fp16            # same kernel as on the A100, for comparison with FA3
     - flash_attention_3_fp16
     - flash_attention_3_fp8_static      # FP8 with static scales
     - flash_attention_3_fp8_vcs         # FP8 with static scales and static V-centering
     - sage_attention_2_fp8pv_fp16       # SA2 for Hopper (INT8 QK, FP8 PV), one call per event
     - sage_attention_varlen_fp16        # Sage varlen (INT8 QK per block, FP16 PV), one call per batch
+  flatiron_h200: *hopper
   arrhenius_gh200: *hopper
   openlab_rtx6000:
     - flash_attention_2_fp16

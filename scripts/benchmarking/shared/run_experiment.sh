@@ -15,7 +15,7 @@ case "$PLATFORM" in
     leonardo_a100)
         module --force purge; module load python gcc cmake cuda/12.6
         TMP="$SCRATCH" ;;
-    flatiron_a100|flatiron_h100)
+    flatiron_a100|flatiron_h100|flatiron_h200)
         module --force purge; module load modules/2.4-20250724; module load slurm gcc cmake ;;
     arrhenius_gh200)
         module purge

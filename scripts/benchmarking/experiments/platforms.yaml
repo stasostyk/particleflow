@@ -18,6 +18,11 @@ flatiron_h100:
   sm: 90
   data_dir: /mnt/ceph/users/$USER/colliderml
   runs_dir: /mnt/ceph/users/$USER
+flatiron_h200:
+  label: Flatiron, H200
+  sm: 90
+  data_dir: /mnt/ceph/users/$USER/colliderml
+  runs_dir: /mnt/ceph/users/$USER
 arrhenius_gh200:
   label: Arrhenius, GH200
   sm: 90

@@ -1,0 +1,18 @@
+#!/bin/bash
+# Settings: config.yaml. From the repository root (add --smoke for a quick test):
+#     sbatch scripts/benchmarking/experiments/graph4_input_length_from_real_samples_tracks_hits/flatiron_h200.sh
+
+#SBATCH --job-name=graph4_flatiron_h200
+#SBATCH --partition=gpu
+#SBATCH --constraint=h200
+#SBATCH --time=10:00:00
+#SBATCH --nodes=1
+#SBATCH --ntasks-per-node=1
+#SBATCH --cpus-per-task=8
+#SBATCH --gres=gpu:1
+#SBATCH --mem=64G
+#SBATCH --output=logs_slurm/log_%x_%j.out
+#SBATCH --error=logs_slurm/log_%x_%j.err
+
+cd "${SLURM_SUBMIT_DIR:-$PWD}"
+exec bash scripts/benchmarking/shared/run_experiment.sh flatiron_h200 graph4_input_length_from_real_samples_tracks_hits "$@"

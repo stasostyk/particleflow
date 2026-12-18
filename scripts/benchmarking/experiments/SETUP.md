@@ -11,6 +11,7 @@ then start the full runs.
 | Leonardo, A100 | `leonardo_a100` | `$FAST` | FA2, Sage | `sbatch` |
 | Flatiron, A100 | `flatiron_a100` | see below | FA2, Sage | `sbatch` |
 | Flatiron, H100 | `flatiron_h100` | see below | FA2, FA3, Sage | `sbatch` |
+| Flatiron, H200 | `flatiron_h200` | see below | FA2, FA3, Sage | `sbatch` |
 | Arrhenius, GH200 | `arrhenius_gh200` | `/nobackup/proj/disk/ehpc-ben-2026b12-038/shared` | FA2, FA3, Sage | `sbatch` |
 | openlab, RTX PRO 6000 | `openlab_rtx6000` | `/data/sostykna` | FA2, Sage | `bash` |
 | openlab, L4 | `openlab_l4` | `/data/sostykna` | FA2, Sage | `bash` |
@@ -48,7 +49,7 @@ scripts/benchmarking/shared/install_sage.sh 12.0     # openlab RTX PRO 6000
 sbatch -p genx -c 16 --mem=64G -t 1:30:00 scripts/benchmarking/shared/install_sage.sh   # Flatiron: 8.0 and 9.0
 ```
 
-Flatiron H100 also needs FlashAttention 3:
+Flatiron H100 and H200 also need FlashAttention 3:
 
 ```
 scripts/benchmarking/shared/install_fa3.sh
