@@ -1,14 +1,17 @@
 """Benchmark-controlled attention for the MLPF set decoder.
 
 The set decoder's own ``_flash_multihead_attention`` runs PyTorch's packed
-varlen FlashAttention and refuses FP32 inputs. The benchmark keeps every model
-weight and projection in FP32 and varies only the BACKBONE attention backend,
-so the set decoder is held fixed across variants:
+varlen FlashAttention and refuses FP32 inputs, which it would get whenever the
+rest of the model runs in FP32 or TF32. That precision is a separate setting
+(benchmark_variants.Precision: FP32 by default, TF32, or an FP16/BF16 cast or
+autocast). This file controls only the set decoder's attention kernel, which is
+the same whatever the BACKBONE attention backend:
 
 * FP32 reference variant -> exact FP32 attention (masked SDPA, math/efficient).
-* every low-precision variant -> the same PyTorch varlen FlashAttention the
-  model uses in training, at the variant's attention dtype (fp16/bf16), with
-  Q/K/V cast for the kernel only and the output restored to FP32.
+* every other variant -> the same PyTorch varlen FlashAttention the model uses in
+  training, at the variant's kernel dtype (fp16/bf16; fp16 for FP8 backbones,
+  which PyTorch's kernel does not support). Q/K/V are cast for the kernel only
+  and the output is restored to the dtype of the queries.
 
 So SageAttention variants differ from FA2 variants only in the backbone. The
 projections, masking and empty-event handling mirror the upstream function.

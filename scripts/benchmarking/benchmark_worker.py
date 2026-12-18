@@ -50,11 +50,10 @@ FP8_DTYPE = "float8_e4m3fn"
 # slot, not per input element). Slot-wise errors are then raw, slot-aligned
 # differences; the permutation-invariant physics comparison is the real test.
 SET_OUTPUT = False
-MODES = ("e2e", "gpu_only")
+MODES = ("model", "full")  # see time_batch
 # Global override: run EVERY external-attention variant with the whole model cast to
 # FP16. Normally leave False and choose per variant (*_model / *_autocast names).
 FULL_FP16 = False
-# MODES = ("gpu_only")
 
 def model_precision(variant) -> tuple[torch.dtype, bool]:
     """(dtype, autocast) of everything outside the attention kernel; the reference stays FP32."""
@@ -634,6 +633,16 @@ def cuda_cleanup(device: torch.device):
     torch.cuda.empty_cache()  # Allocator only; process exit destroys the CUDA context.
 
 
+def cleanup_and_report(device, sampler) -> dict[str, float | None]:
+    """Free PyTorch's cache; the memory still in use shows whether that worked."""
+    reserved_before = torch.cuda.memory_reserved(device) / MIB
+    cuda_cleanup(device)
+    return {"reserved_before_cleanup_mib": reserved_before,
+            "reserved_mib": torch.cuda.memory_reserved(device) / MIB,
+            "allocated_mib": torch.cuda.memory_allocated(device) / MIB,
+            "device_used_mib": sampler.used_mib()}
+
+
 def profiler_keys(prof) -> list[str]:
     return sorted({e.key for e in prof.key_averages()})
 
@@ -901,6 +910,16 @@ class NvmlSampler:
                 row["power_w"] = float(nv.nvmlDeviceGetPowerUsage(self._handle)) / 1000
             except Exception:
                 pass
+            try:
+                row["sm_clock_mhz"] = float(nv.nvmlDeviceGetClockInfo(self._handle, nv.NVML_CLOCK_SM))
+                row["temperature_c"] = float(nv.nvmlDeviceGetTemperature(self._handle, nv.NVML_TEMPERATURE_GPU))
+                reasons = nv.nvmlDeviceGetCurrentClocksThrottleReasons(self._handle)
+                row["power_capped_pct"] = 100.0 * bool(reasons & nv.nvmlClocksThrottleReasonSwPowerCap)
+                # Overheating or a hardware brake: such a measurement should be repeated.
+                row["slowdown_pct"] = 100.0 * bool(reasons & (
+                    nv.nvmlClocksThrottleReasonHwSlowdown | nv.nvmlClocksThrottleReasonSwThermalSlowdown))
+            except Exception:
+                pass
             self.samples.append(row)
         except Exception as exc:
             if self.reason is None:
@@ -911,8 +930,22 @@ class NvmlSampler:
             self._sample()
             self._stop.wait(self.period_s)
 
+    def used_mib(self) -> float | None:
+        """Memory in use on the whole GPU now."""
+        try:
+            return float(self._nvml.nvmlDeviceGetMemoryInfo(self._handle).used / MIB)
+        except Exception:
+            return None
+
+    def _energy_j(self) -> float | None:
+        try:  # The GPU's own energy counter
+            return self._nvml.nvmlDeviceGetTotalEnergyConsumption(self._handle) / 1000
+        except Exception:
+            return None
+
     def start(self):
         self.samples = []
+        self._energy_start = self._energy_j()
         if self.available:
             self._stop.clear()
             self._sample()
@@ -925,14 +958,19 @@ class NvmlSampler:
             if self._thread:
                 self._thread.join(timeout=5)
             self._sample()
+        energy = self._energy_j()
         samples = list(self.samples)
         result: dict[str, Any] = {"nvml_sample_count": len(samples)}
+        if energy is not None and self._energy_start is not None:
+            result["energy_j"] = energy - self._energy_start
         if not samples:
             return result
         for key, metric in (("gpu_util_pct", "gpu_util_pct"),
                             ("memory_controller_util_pct", "mem_controller_util_pct"),
                             ("device_used_mib", "device_used_mib"),
-                            ("power_w", "power_w")):
+                            ("power_w", "power_w"), ("sm_clock_mhz", "sm_clock_mhz"),
+                            ("temperature_c", "temperature_c"), ("power_capped_pct", "power_capped_pct"),
+                            ("slowdown_pct", "slowdown_pct")):
             values = [item[key] for item in samples if key in item]
             if values:
                 result[f"mean_{metric}"] = float(np.mean(values))
@@ -952,6 +990,9 @@ class NoTelemetrySampler:
     reason = "Disabled by --no-telemetry"
     mapping = None
 
+    def used_mib(self):
+        return None
+
     def start(self):
         pass
 
@@ -962,25 +1003,58 @@ class NoTelemetrySampler:
         pass
 
 
-def time_batch(model, variant, batch, mode: str, device, pinned):
-    if mode == "e2e":
+class HostStaging:
+    """Raw events and one reusable pinned buffer, for the "full" timing mode."""
+
+    def __init__(self, events, batches, pinned: bool):
+        self.events = events
+        self.x = torch.zeros(max(x.numel() for x, _, _ in batches), dtype=torch.float32, pin_memory=pinned)
+        self.mask = torch.zeros(max(m.numel() for _, m, _ in batches), dtype=torch.bool, pin_memory=pinned)
+
+    def assemble(self, batch):
+        """The same padded batch as make_batches, written into the pinned buffer."""
+        shape, ids = batch[0].shape, batch[2]
+        x = self.x[:shape.numel()].view(shape)
+        mask = self.mask[:shape[0] * shape[1]].view(shape[:2])
+        for i, event_id in enumerate(ids):
+            event = self.events[event_id]
+            n = len(event)
+            x[i, :n].copy_(event)
+            x[i, n:].zero_()
+            mask[i, :n] = True
+            mask[i, n:] = False
+        return x, mask, ids
+
+
+def time_batch(model, variant, batch, mode: str, device, pinned, staging=None):
+    """Milliseconds of one batch on the CPU clock; the GPU is idle at both ends.
+
+    model: the forward pass only, inputs already in GPU memory.
+    full:  separate events in CPU memory -> padded batch -> GPU -> forward pass ->
+           predictions in CPU memory.
+    e2e:   ready-made pinned batch -> GPU -> forward pass (used by tuning/ only).
+    """
+    if mode == "model":
+        x, mask = to_gpu(batch, device, pinned)
         torch.cuda.synchronize(device)
         t0 = time.perf_counter()
+        with nvtx.annotate("fwd_pass", color="green"):
+            out = forward(model, variant, x, mask)
+        torch.cuda.synchronize(device)
+        result_ms = 1000 * (time.perf_counter() - t0)
+    elif mode in ("full", "e2e"):
+        torch.cuda.synchronize(device)
+        t0 = time.perf_counter()
+        if mode == "full":
+            batch = staging.assemble(batch)
         x, mask = to_gpu(batch, device, pinned)
         out = forward(model, variant, x, mask)
+        if mode == "full":
+            out = [t.cpu() for t in out if isinstance(t, torch.Tensor)]
         torch.cuda.synchronize(device)
         result_ms = 1000 * (time.perf_counter() - t0)
     else:
-        x, mask = to_gpu(batch, device, pinned)
-        torch.cuda.synchronize(device)
-        begin = torch.cuda.Event(enable_timing=True)
-        end = torch.cuda.Event(enable_timing=True)
-        begin.record()
-        with nvtx.annotate("fwd_pass", color="green"):
-            out = forward(model, variant, x, mask)
-        end.record()
-        end.synchronize()
-        result_ms = begin.elapsed_time(end)
+        raise ValueError(f"Unknown timing mode: {mode}")
     del out, x, mask
     return result_ms
 
@@ -995,6 +1069,20 @@ def student_ci(values: list[float]) -> dict[str, float]:
     half = float(t.ppf(0.975, len(a) - 1) * sd / np.sqrt(len(a)))
     return {"mean": mean, "ci95_low": mean - half, "ci95_high": mean + half,
             "std": sd, "n": len(a)}
+
+
+def compile_model(model, mode: str, dynamic: bool | None):
+    """torch.compile, except for the set decoder's slot seeding and hit pooling.
+
+    Their tensor sizes depend on the data (unique, nonzero), and with dynamic shapes PyTorch 2.11
+    fails to generate code for them at some input sizes. They run eagerly, like dense_to_jagged
+    and the external attention kernels.
+    """
+    decoder = getattr(model, "set_decoder", None)
+    for method in ("_input_conditioned_queries", "_group_hits"):
+        if hasattr(decoder, method):
+            setattr(decoder, method, torch.compiler.disable(getattr(decoder, method)))
+    return torch.compile(model, mode=mode, dynamic=dynamic)
 
 
 def compiled_graph_count() -> int:
@@ -1012,7 +1100,8 @@ def prewarm_real_batches(model, variant, batches, device, pinned):
     torch.cuda.synchronize(device)
     t0 = time.perf_counter()
     with torch.inference_mode():
-        for batch in batches:
+        # Two passes: the first one after compiling can still be much slower than the later ones.
+        for batch in batches * 2:
             x, mask = to_gpu(batch, device, pinned)
             out = forward(model, variant, x, mask)
             del out, x, mask
@@ -1027,7 +1116,10 @@ def prewarm_real_batches(model, variant, batches, device, pinned):
     }
 
 
-def benchmark_scope(model, variant, batches, mode, device, pinned, repeats, sampler):
+def benchmark_scope(model, variant, batches, mode, device, pinned, repeats, sampler, events=None):
+    staging = HostStaging(events, batches, pinned) if mode == "full" else None
+    if staging is not None and variant.input_transform is not None:
+        raise ValueError("The full timing mode does not support input_transform")
     runs = []
     with torch.inference_mode():
         for repeat in range(repeats):
@@ -1042,7 +1134,7 @@ def benchmark_scope(model, variant, batches, mode, device, pinned, repeats, samp
             try:
                 for index, batch in enumerate(batches):
                     try:
-                        elapsed.append(time_batch(model, variant, batch, mode, device, pinned))
+                        elapsed.append(time_batch(model, variant, batch, mode, device, pinned, staging))
                     except torch.cuda.OutOfMemoryError:
                         free, total = torch.cuda.mem_get_info(device)
                         print(f"OOM: {variant.name} {mode} repeat={repeat} batch={index} "
@@ -1055,11 +1147,15 @@ def benchmark_scope(model, variant, batches, mode, device, pinned, repeats, samp
                 telemetry = sampler.stop()
             seconds = sum(elapsed) / 1000
             events_count = sum(len(batch[2]) for batch in batches)
+            if "energy_j" in telemetry:  # of the whole pass, including untimed steps between batches
+                telemetry["energy_per_event_j"] = telemetry["energy_j"] / events_count
             runs.append({
                 "repeat": repeat,
                 "batch_latencies_ms": elapsed,
-                "p95_latency_ms": float(np.percentile(elapsed, 95)),
+                "mean_latency_ms": float(np.mean(elapsed)),
                 "p50_latency_ms": float(np.percentile(elapsed, 50)),
+                "p95_latency_ms": float(np.percentile(elapsed, 95)),
+                "p99_latency_ms": float(np.percentile(elapsed, 99)),
                 "throughput_events_per_s": events_count / seconds,
                 "observed_throughput_events_per_s": events_count / sweep_wall_s,
                 "sweep_wall_s": sweep_wall_s,
@@ -1070,11 +1166,12 @@ def benchmark_scope(model, variant, batches, mode, device, pinned, repeats, samp
                 "peak_reserved_mib": torch.cuda.max_memory_reserved(device) / MIB,
                 **telemetry,
             })
-    always = ("p95_latency_ms", "p50_latency_ms", "throughput_events_per_s",
+    always = ("mean_latency_ms", "p50_latency_ms", "p95_latency_ms", "p99_latency_ms", "throughput_events_per_s",
               "observed_throughput_events_per_s", "sweep_wall_s",
               "peak_allocated_mib", "peak_reserved_mib")
     optional = ("mean_gpu_util_pct", "peak_gpu_util_pct", "mean_mem_controller_util_pct",
-                "mean_device_used_mib", "peak_device_used_mib", "mean_power_w")
+                "mean_device_used_mib", "peak_device_used_mib", "mean_power_w", "energy_per_event_j",
+                "mean_sm_clock_mhz", "peak_temperature_c", "mean_power_capped_pct", "mean_slowdown_pct")
     summary = {key: student_ci([row[key] for row in runs]) for key in always}
     for key in optional:
         rows_with_metric = [row[key] for row in runs if key in row]
@@ -1086,7 +1183,7 @@ def benchmark_scope(model, variant, batches, mode, device, pinned, repeats, samp
             "notes": {
                 "throughput_events_per_s": "events / sum of measured per-batch intervals",
                 "observed_throughput_events_per_s":
-                    "events / whole repeat wall time (includes host dispatch and untimed H2D for gpu_only)",
+                    "events / whole repeat wall time, including the untimed steps between batches",
                 "steady_state_valid": ("False if Dynamo counters report graph creation during "
                                        "timed repeats; does not rule out an eager fallback"),
             }}
@@ -1356,7 +1453,7 @@ def run_job(job: dict[str, Any], variant_name: str, output: Path):
     compile_dynamic = {"auto": None, "true": True, "false": False}[
         settings.get("compile_dynamic", "auto")]
     if compiled:
-        model = torch.compile(model, mode=compile_mode, dynamic=compile_dynamic)
+        model = compile_model(model, compile_mode, compile_dynamic)
     compiled_verification = None
     sysinfo = {
         "pytorch": torch.__version__, "cuda_runtime": torch.version.cuda,
@@ -1453,14 +1550,19 @@ def run_job(job: dict[str, Any], variant_name: str, output: Path):
                 }
                 # Real inputs: identical masks, dispatch keys and sequences as
                 # timing. The first pass also pays any lazy compiler startup.
+                # First free what the checks and other batch sizes left in PyTorch's cache (~56 GB), so that
+                # reserved and NVML memory belong to this batch size. The prewarm refills the cache.
+                entry["memory_at_start"] = cleanup_and_report(device, sampler)
+                print(f"  memory before this batch size (MiB): {entry['memory_at_start']}", flush=True)
                 entry["prewarm"] = prewarm_real_batches(model, variant, batches, device, pinned)
                 print(f"  prewarm: {entry['prewarm']['unique_padded_shapes']} shapes, "
                       f"{entry['prewarm']['wall_s']:.2f}s incl. compile, "
                       f"{entry['prewarm']['new_compiled_graphs']} new Dynamo graphs", flush=True)
                 torch.cuda.synchronize(device)
-                for mode in MODES:
+                for mode in settings["timing"]:
                     entry["timings"][mode] = benchmark_scope(
-                        model, variant, batches, mode, device, pinned, settings["repeats"], sampler)
+                        model, variant, batches, mode, device, pinned, settings["repeats"], sampler,
+                        events)
                     if not entry["timings"][mode]["steady_state_valid"]:
                         print(f"WARNING: {variant_name} B={b} {mode} created Dynamo graphs "
                               "DURING timed repeats; these results are not steady-state!",
@@ -1481,11 +1583,10 @@ def run_job(job: dict[str, Any], variant_name: str, output: Path):
                             multiple, settings["fixed_seq_len"], device, pinned)
                 result["results"][str(b)] = entry
                 atomic_json(result, output)  # Keep completed batch sizes on disk on failure.
-                ideal = entry["timings"]["gpu_only"]["summary"]["throughput_events_per_s"]["mean"]
-                rate = entry["timings"]["e2e"]["summary"]["observed_throughput_events_per_s"]["mean"]
-                util = entry["timings"]["gpu_only"]["summary"]["mean_gpu_util_pct"]
-                print(f"  B={b} e2e_wall_rate={rate:.1f} events/s "
-                      f"(ideal GPU-event sum={ideal:.1f}), "
+                rates = {mode: t["summary"]["throughput_events_per_s"]["mean"]
+                         for mode, t in entry["timings"].items()}
+                util = entry["timings"][settings["timing"][0]]["summary"]["mean_gpu_util_pct"]
+                print(f"  B={b} events/s: {', '.join(f'{m}={r:.1f}' for m, r in rates.items())}, "
                       f"GPU util={util['mean'] if util else 'N/A'}%, "
                       f"MAE={entry['accuracy']['mae']}, "
                       f"by_head={entry['accuracy']['mae_by_head']}, "

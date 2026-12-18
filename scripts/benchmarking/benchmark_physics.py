@@ -272,7 +272,7 @@ def run_variant(W, torch, OutputMode, variant, settings, config, state, multiple
         if compile_dynamic is False:
             print("WARNING: dynamic=False compiles one static graph per shape; past Dynamo's per-function "
                   "cache limit later shapes can silently run eager.", flush=True)
-        model = torch.compile(model, mode=compile_mode, dynamic=compile_dynamic)  # run_job
+        model = W.compile_model(model, compile_mode, compile_dynamic)  # run_job
     pinned = not settings["no_pin_memory"]                                         # run_job
     batches = W.host_batches(W.make_batches(events, settings["batch_size"], multiple,  # run_job (per-B body)
                                             settings["fixed_seq_len"], settings.get("batch_order", "sequential")),

@@ -1,0 +1,37 @@
+# Graph 1: speed and accuracy against the precision of the non-attention part of the model.
+title: "Model precision, tracks + clusters"
+study: precision_study
+model_run: colliderml_track_cluster_attention_seed12345_20261202_080056_478292
+dataset: colliderml_ttbar_full/1:1.0.0
+split: "test[:2500]"          # the events that download_full_inputs.py fetches
+reference: fp32_efficient     # FP32 with PyTorch's memory-efficient attention; the only one supported
+
+attention:
+  fp16: flash_attention_2_fp16  # FP32, TF32 and FP16 rows
+  bf16: flash_attention_2_bf16  # BF16 rows
+
+model_precisions:               # row name: precision of the rest of the model
+  FP32: fp32
+  TF32: tf32
+  FP16 autocast: fp16_autocast
+  FP16 full cast: fp16_model
+  BF16 autocast: bf16_autocast
+  BF16 full cast: bf16_model
+  # enc32: the input encoder, and so the residual stream, stay in FP32
+  FP16 autocast, FP32 encoder+residual: fp16_autocast_enc32
+  FP16 full cast, FP32 encoder+residual: fp16_model_enc32
+  BF16 autocast, FP32 encoder+residual: bf16_autocast_enc32
+  BF16 full cast, FP32 encoder+residual: bf16_model_enc32
+
+settings:
+  batch_sizes: [1, 16, 64]
+  timing_events: 2500           # of the 2500 test events
+  repeats: 3
+  physics_events: 2500          # events of the jet comparison with FP32
+  physics_batch_size: 16
+  warmup_iters: 3
+  warmup_seq_len: 1664
+  pad_bin_size: 8
+  compile: true                 # torch.compile(dynamic=True); the FP32 reference is never compiled
+
+platform_settings: {}           # changes on one machine, e.g. openlab_l4: {batch_sizes: [1, 16]}

@@ -183,7 +183,7 @@ _FLASH = (
                    extra_notes="; FP8 static per-head scales, no rotation"),
     _flash_variant(3, "fp8", "float8_e4m3fn", suffix="_clamp",
                    extra_notes="; FP8 plain cast clamped to +/-448, no scales"),
-    # FP8 accuracy fixes (see fp8_diagnose.py): split-KV + exact V-centering.
+    # FP8 accuracy fixes (see tuning/fp8_diagnose.py): split-KV + exact V-centering.
     *(_flash_variant(3, "fp8", "float8_e4m3fn", fp8_scaling="static", fp8_kv_chunk=c,
                      fp8_v_center=vc,
                      suffix=(f"_kv{c}" if c else "") + {"none": "", "static": "_vcs", "dynamic": "_vcd"}[vc],

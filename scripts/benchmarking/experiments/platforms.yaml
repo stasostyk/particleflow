@@ -1,0 +1,35 @@
+# The machines of all experiments. Environment variables are expanded on the machine.
+#   sm        GPU architecture; a run stops if the GPU is a different one
+#   data_dir  folder that contains colliderml_ttbar_full/
+#   runs_dir  folder that contains the model runs (model_run in config.yaml)
+# Models and data: scripts/benchmarking/shared/download_full_inputs.py DATA_DIR
+leonardo_a100:
+  label: Leonardo, A100
+  sm: 80
+  data_dir: $FAST
+  runs_dir: $FAST/colliderml
+flatiron_a100:
+  label: Flatiron, A100
+  sm: 80
+  data_dir: /mnt/ceph/users/$USER/colliderml
+  runs_dir: /mnt/ceph/users/$USER
+flatiron_h100:
+  label: Flatiron, H100
+  sm: 90
+  data_dir: /mnt/ceph/users/$USER/colliderml
+  runs_dir: /mnt/ceph/users/$USER
+arrhenius_gh200:
+  label: Arrhenius, GH200
+  sm: 90
+  data_dir: /nobackup/proj/disk/ehpc-ben-2026b12-038/shared
+  runs_dir: /nobackup/proj/disk/ehpc-ben-2026b12-038/shared/colliderml
+openlab_rtx6000:
+  label: openlab, RTX PRO 6000
+  sm: 120
+  data_dir: /data/sostykna
+  runs_dir: /data/sostykna/colliderml
+openlab_l4:
+  label: openlab, L4
+  sm: 89
+  data_dir: /data/sostykna
+  runs_dir: /data/sostykna/colliderml

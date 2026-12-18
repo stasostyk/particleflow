@@ -12,6 +12,9 @@ Run the same command on every cluster, from the repository root, inside an alloc
       --outdir precision_table_h100 --label "Cluster X, H100"
   python scripts/benchmarking/precision_table.py compare precision_table_*/precision_table.json
 
+--config FILE.json replaces the model, rows and settings below; experiments/graph1_* and graph2_*
+use it to measure what their config.yaml asks for (shared/run_experiment.py).
+
 run      Writes <outdir>/precision_table.json and .md. Every row is measured in its own processes. If a
          job is interrupted or a row fails, repeat the same command: finished measurements are kept.
          Exit code 1 if any measurement failed (its error is in the JSON, the other rows are complete).
@@ -19,7 +22,7 @@ compare  Puts several JSON files side by side and warns if their code, inputs or
 
 Inputs: <run-dir>/checkpoints/best.pth and <run-dir>/model_kwargs.pkl of
 colliderml_track_cluster_attention_seed12345_20261202_080056_478292, and at least the first 2,500 test
-events of colliderml_ttbar_full/1:1.0.0 (cineca/download_full_inputs.sh). Their hashes are checked, so
+events of colliderml_ttbar_full/1:1.0.0 (tuning/cineca/download_full_inputs.sh). Their hashes are checked, so
 all clusters measure the same model on the same events.
 Needs an NVIDIA GPU supported by FlashAttention-2: Ampere, Ada, Hopper or Blackwell.
 """
@@ -53,12 +56,14 @@ ENC32_ROWS = [("FP16 autocast, FP32 encoder+residual", "flash_attention_2_fp16_a
               ("BF16 autocast, FP32 encoder+residual", "flash_attention_2_bf16_autocast_enc32"),
               ("BF16 full cast, FP32 encoder+residual", "flash_attention_2_bf16_model_enc32")]
 CONFIG = {"batch_sizes": [1, 16, 64], "timing_events": 256, "repeats": 10, "physics_events": 1000,
-          "physics_batch_size": 16, "warmup_iters": 3, "warmup_seq_len": 1664, "pad_bin_size": 8}
+          "physics_batch_size": 16, "warmup_iters": 3, "warmup_seq_len": 1664, "pad_bin_size": 8,
+          "compile": False}
 SMOKE = {**CONFIG, "batch_sizes": [1, 4], "timing_events": 8, "repeats": 2, "physics_events": 16,
          "physics_batch_size": 4}
 # Inputs of the Leonardo A100 measurements. Fingerprints are of the model input features, by event count.
 EXPECTED_FILES = {"checkpoint": "96c5101284db49d11a6be509616a0e744a4c981e59daa6e144167ac6eabb4574",
                   "model_kwargs": "2ace11a3a090dc57c0db44587111a2c74a65aec77fd6aa9ea3e44ae65224095c"}
+MODEL, ATTENTION = "track+cluster, no pileup", "FlashAttention-2 (kernel dtype per row)"
 EXPECTED_EVENTS = {256: "6ac6e53d3eb82c7e330ed3572d1c0690a38c19aa9a6081264b94875a28effec2",
                    1000: "936769bd86dbbf677accccb4582a09384215f1849791ec95cf6b4437e70595ee"}
 
@@ -140,7 +145,8 @@ def common_options(args, cfg) -> list[str]:
     return ["--checkpoint", str(args.run_dir / "checkpoints/best.pth"),
             "--model-kwargs", str(args.run_dir / "model_kwargs.pkl"), "--data-dir", str(args.data_dir),
             "--dataset", DATASET, "--split", SPLIT, "--allow-partial-state",
-            "--pad-bin-size", str(cfg["pad_bin_size"]), "--warmup-seq-len", str(cfg["warmup_seq_len"])]
+            "--pad-bin-size", str(cfg["pad_bin_size"]), "--warmup-seq-len", str(cfg["warmup_seq_len"]),
+            *(["--compile", "--compile-mode", "default", "--compile-dynamic", "true"] if cfg["compile"] else [])]
 
 
 def execute(command, log: Path) -> None:
@@ -161,7 +167,7 @@ def measure_timing(args, cfg, variant) -> dict:
         # The FP32 reference predictions are computed once, by the first row.
         reference = args.outdir / "timing" / "reference_predictions.pt"
         execute([sys.executable, "-u", str(HERE / "benchmark.py"), *common_options(args, cfg),
-                 "--outdir", str(root), "--variants", variant, "--num-events", str(cfg["timing_events"]),
+                 "--outdir", str(root), "--timing", "model", "--variants", variant, "--num-events", str(cfg["timing_events"]),
                  "--batch-sizes", *map(str, cfg["batch_sizes"]), "--repeats", str(cfg["repeats"]),
                  "--warmup-iters", str(cfg["warmup_iters"]),
                  *(["--reuse-reference", str(reference)] if reference.is_file()
@@ -170,11 +176,13 @@ def measure_timing(args, cfg, variant) -> dict:
     rates, accuracy = {}, None
     for b in cfg["batch_sizes"]:
         result = report["results"][str(b)][variant]
-        timing = result["timings"]["e2e"]
-        rate = timing["summary"]["observed_throughput_events_per_s"]
+        timing = result["timings"]["model"]
+        rate = timing["summary"]["throughput_events_per_s"]
         rates[str(b)] = {"mean": rate["mean"], "std_over_repeats": rate["std"],
                          "steady_state": timing["steady_state_valid"],
-                         "peak_allocated_mib": (timing["summary"].get("peak_allocated_mib") or {}).get("mean")}
+                         # Latency, memory, utilization, power, energy, clock, temperature, slowdown.
+                         **{k: v and v["mean"] for k, v in timing["summary"].items()},
+                         "memory_at_start": result["memory_at_start"]}
         accuracy = result["accuracy"]  # Kept: the largest batch size.
     # A full cast also rounds the inputs, which can reorder the output slots of the set decoder.
     precision = report["variant_specs"][variant]["precision"]
@@ -251,21 +259,34 @@ def log(message) -> None:
     print(f"[{datetime.now():%H:%M:%S}] {message}", flush=True)
 
 
+def load_config(path: Path) -> None:
+    """Replace the built-in table: {model, attention, dataset, split, rows: [[name, variant]], config}."""
+    global MODEL, ATTENTION, DATASET, SPLIT, ROWS, CONFIG
+    spec = json.loads(path.read_text())
+    unknown = set(spec["config"]) ^ set(CONFIG)
+    if unknown:
+        raise SystemExit(f"{path}: missing or unknown settings {sorted(unknown)}")
+    MODEL, ATTENTION, DATASET, SPLIT = (spec[k] for k in ("model", "attention", "dataset", "split"))
+    ROWS, CONFIG = [tuple(r) for r in spec["rows"]], spec["config"]
+
+
 def run(args) -> int:
     args.outdir, args.run_dir, args.data_dir = (p.resolve() for p in (args.outdir, args.run_dir, args.data_dir))
-    cfg = SMOKE if args.smoke else CONFIG
+    if args.config:
+        load_config(args.config)
+    cfg = SMOKE if args.smoke and not args.config else CONFIG
     files = {"checkpoint": args.run_dir / "checkpoints/best.pth", "model_kwargs": args.run_dir / "model_kwargs.pkl"}
     missing = [str(p) for p in (*files.values(), args.data_dir) if not p.exists()]
     if missing:
         raise SystemExit(f"Not found: {missing}")
     hashes = {k: sha256(p) for k, p in files.items()}
-    if hashes != EXPECTED_FILES and not args.allow_different_inputs:
+    if hashes != EXPECTED_FILES and not (args.allow_different_inputs or args.config):
         raise SystemExit(f"Model files differ from the Leonardo measurement: {hashes}; expected "
                          f"{EXPECTED_FILES}. Use --allow-different-inputs to run anyway.")
     system, code = system_info(), code_info()
     (args.outdir / "logs").mkdir(parents=True, exist_ok=True)
     # Saved measurements are only continued with the same GPU type, code, software and configuration.
-    identity = {"config": cfg, "model_files_sha256": hashes, "code_sha256": code["sha256"],
+    identity = {"config": cfg, "dataset": DATASET, "split": SPLIT, "model_files_sha256": hashes, "code_sha256": code["sha256"],
                 **{k: system[k] for k in ("gpu", "pytorch", "cuda_runtime", "flash_attn")}}
     identity_file = args.outdir / "identity.json"
     if identity_file.is_file() and json.loads(identity_file.read_text()) != identity:
@@ -276,7 +297,7 @@ def run(args) -> int:
     rows = ROWS + (ENC32_ROWS if args.enc32 else [])
     report = {"schema": SCHEMA, "label": args.label or system["gpu"],
               "created_utc": datetime.now(timezone.utc).isoformat(), "smoke_test": args.smoke,
-              "model": "track+cluster, no pileup", "attention": "FlashAttention-2 (kernel dtype per row)",
+              "model": MODEL, "attention": ATTENTION,
               "dataset": DATASET, "split": SPLIT, "config": cfg, "model_files_sha256": hashes,
               "code": code, "system": system, "events_sha256": {}, "jets": None, "rows": []}
     timings, errors, predicted = {}, {v: {} for _, v in rows}, []
@@ -319,7 +340,7 @@ def run(args) -> int:
             "jets_matching_fp32": jets.get(variant), "errors": errors[variant] or None})
     counts = {"timing": cfg["timing_events"], "physics": cfg["physics_events"]}
     report["same_events_as_leonardo"] = {  # None: no known fingerprint (smoke test).
-        k: (h == EXPECTED_EVENTS[counts[k]] if counts[k] in EXPECTED_EVENTS else None)
+        k: (h == EXPECTED_EVENTS[counts[k]] if counts[k] in EXPECTED_EVENTS and hashes == EXPECTED_FILES else None)
         for k, h in report["events_sha256"].items()}
     write_json(report, args.outdir / "precision_table.json")
     table = markdown(report)
@@ -372,6 +393,7 @@ def main() -> int:
     r.add_argument("--label", help='Name in the tables, e.g. "Cluster X, H100" (default: the GPU name)')
     r.add_argument("--enc32", action="store_true",
                    help="Add four rows with the input encoder and residual stream in FP32")
+    r.add_argument("--config", type=Path, help="JSON file with the model, rows and settings to use instead")
     r.add_argument("--smoke", action="store_true", help="Few events: tests the installation, not a measurement")
     r.add_argument("--allow-different-inputs", action="store_true", help="Accept other model files")
     c = sub.add_parser("compare", help="Tables of several precision_table.json files")

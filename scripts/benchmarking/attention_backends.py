@@ -16,7 +16,7 @@ SageAttention2 has one variant per PV precision (INT8 per-thread QK^T in both):
          SM80/SM86   -> sageattn_qk_int8_pv_fp16_cuda
 * sa2_fp8pv:  ``sageattention`` >= 2.0. FP8 (e4m3) PV, "fp32+fp32" accumulation:
          SM90        -> sageattn_qk_int8_pv_fp8_cuda_sm90 (Hopper wgmma/TMA; requires
-                        the patched sm90_compile.py, see flatiron/patch_sage_sm90.py)
+                        the patched sm90_compile.py, see shared/patch_sage_sm90.py)
          SM89/SM120  -> sageattn_qk_int8_pv_fp8_cuda
 * sa_varlen: ``sageattention`` >= 2.0. sageattn_varlen: Triton, NATIVE packed
          varlen (cu_seqlens), per-block INT8 QK^T (SageAttention1 granularity:
@@ -91,7 +91,7 @@ SAGE_DISPATCH = {
         (8, 9): ("sageattn_qk_int8_pv_fp8_cuda",
                  {"qk_quant_gran": "per_thread", "pv_accum_dtype": "fp32+fp32"}),
         # Hopper-optimized wgmma/TMA kernel. Needs the sm90_compile.py fix
-        # (flatiron/patch_sage_sm90.py); _check_sage_sm90_wrapper enforces it.
+        # (shared/patch_sage_sm90.py); _check_sage_sm90_wrapper enforces it.
         (9, 0): ("sageattn_qk_int8_pv_fp8_cuda_sm90",
                  {"qk_quant_gran": "per_thread", "pv_accum_dtype": "fp32+fp32"}),
         (12, 0): ("sageattn_qk_int8_pv_fp8_cuda",
@@ -217,7 +217,7 @@ def _check_sage_sm90_wrapper():
                 f"sageattention.sm90_compile.{op} is not the registered custom op "
                 f"(got {getattr(sm90, op, None)!r}): this is SageAttention 2.2.0's fake-op name "
                 f"collision, so the Hopper kernel would never run. Fix with: python "
-                f"scripts/benchmarking/flatiron/patch_sage_sm90.py {sm90.__file__}")
+                f"scripts/benchmarking/shared/patch_sage_sm90.py {sm90.__file__}")
 
 
 @lru_cache(maxsize=None)

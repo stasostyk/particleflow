@@ -30,7 +30,7 @@ import urllib.request
 
 HUB = "https://huggingface.co"
 REPO = "jpata/particleflow"
-# Pinned revisions, the same as cineca/download_full_inputs.sh.
+# Pinned revisions, the same as tuning/cineca/download_full_inputs.sh.
 MODEL_REVISION = "5a5fb48e334ca9878d49a3c59356cedc4f5b5efd"
 DATA_REVISION = "2990c37a645f0f8442eafeb4470eac12940861bb"
 MODEL_SOURCE = "colliderml/full/tfds-1.0.0"

@@ -58,6 +58,8 @@ def parse_args():
                    help="Untimed B=1 reference model (never included in timing sweep)")
     p.add_argument("--variants", nargs="+", choices=list(REGISTRY), default=["fp16_flash"],
                    help="Variants to time; reference automatically runs first")
+    p.add_argument("--timing", nargs="+", choices=["model", "full"], default=["model", "full"],
+                   help="model: forward pass only; full: batching, copies to and from the GPU, forward pass")
     p.add_argument("--compile", action="store_true", help="Override and compile all TIMED variants (reference stays eager)")
     p.add_argument("--compile-mode", choices=["default", "reduce-overhead", "max-autotune"],
                    default="default")
@@ -138,6 +140,7 @@ def render_pdf(report: dict[str, Any], path: Path) -> None:
     batches = report["batch_sizes"]
     results = report["results"]
     colors = {v: plt.get_cmap("tab10")(i % 10) for i, v in enumerate(variants)}
+    modes = report["settings"]["timing"]
     def stat(b: int, variant: str, scope: str, key: str, field="mean"):
         try:
             timing = results[str(b)][variant]["timings"][scope]
@@ -153,9 +156,9 @@ def render_pdf(report: dict[str, Any], path: Path) -> None:
             return float(raw) if raw is not None else float("nan")
         except (KeyError, ValueError, TypeError):
             return float("nan")
-    def plot_lines(ax, key, scope="gpu_only", secondary_scope=False, confidence=False):
+    def plot_lines(ax, key, scope=modes[0], secondary_scope=False, confidence=False):
         for variant in variants:
-            for selected_scope, line in (("gpu_only", "-"), ("e2e", "--")):
+            for selected_scope, line in zip(modes, ("-", "--")):
                 if not secondary_scope and selected_scope != scope:
                     continue
                 means = [stat(b, variant, selected_scope, key) for b in batches]
@@ -174,22 +177,14 @@ def render_pdf(report: dict[str, Any], path: Path) -> None:
         fig.suptitle("MLPF  |  isolated-process CUDA inference benchmark", fontsize=17,
                      fontweight="bold")
         ax_latency, ax_rate, ax_padding, ax_mem, ax_compile, ax_accuracy = axes.flat
-        plot_lines(ax_latency, "p95_latency_ms", secondary_scope=True, confidence=True)
-        ax_latency.set(title="p95 batch latency (95% confidence bands)", ylabel="ms / batch",
-                       xlabel="Batch size")
-        # GPU-only CUDA-event sums are NOT actual sustained wall throughput:
-        # they exclude CPU dispatch, sync and H2D. Put both in clear context.
         for variant in variants:
-            wall = [stat(b, variant, "e2e", "observed_throughput_events_per_s")
-                    for b in batches]
-            ideal = [stat(b, variant, "gpu_only", "throughput_events_per_s")
-                     for b in batches]
-            ax_rate.plot(batches, wall, "o-", color=colors[variant],
-                         label=f"{variant} e2e wall", linewidth=1.8)
-            ax_rate.plot(batches, ideal, "s:", color=colors[variant],
-                         label=f"{variant} GPU-event sum", alpha=0.7)
-        ax_rate.set(title="Actual e2e wall throughput vs idealized GPU-event sum",
-                    ylabel="Events / second", xlabel="Batch size")
+            for key, line in (("p50_latency_ms", "-"), ("p95_latency_ms", ":")):
+                ax_latency.plot(batches, [stat(b, variant, modes[0], key) for b in batches], "o", linestyle=line,
+                                color=colors[variant], markersize=4, label=f"{variant} {key[:3]}")
+        ax_latency.set(title=f"Batch latency, {modes[0]}: median (solid) and p95 (dotted)", ylabel="ms / batch",
+                       xlabel="Batch size")
+        plot_lines(ax_rate, "throughput_events_per_s", secondary_scope=True, confidence=True)
+        ax_rate.set(title="Throughput", ylabel="Events / second", xlabel="Batch size")
         for variant in variants:
             pad_efficiency = [100 * value(b, variant, "batching", "padding_efficiency")
                               for b in batches]
@@ -199,7 +194,7 @@ def render_pdf(report: dict[str, Any], path: Path) -> None:
                        ylabel="Valid / padded tokens (%)", xlabel="Batch size", ylim=(0, 105))
         plot_lines(ax_mem, "peak_allocated_mib", confidence=True)
         for name in variants:
-            values = [stat(b, name, "gpu_only", "peak_device_used_mib") for b in batches]
+            values = [stat(b, name, modes[0], "peak_device_used_mib") for b in batches]
             ax_mem.plot(batches, values, marker="s", linestyle=":", color=colors[name],
                         linewidth=1.5, markersize=4)
         ax_mem.set(title="GPU peak memory: solid = PyTorch allocated, dotted = NVML physical used",
@@ -231,7 +226,7 @@ def render_pdf(report: dict[str, Any], path: Path) -> None:
         ax_accuracy.set_xticks(batches)
         ax_accuracy.legend(fontsize=7, ncol=2, loc="best")
         fig.supxlabel(
-            "e2e = pinned H2D + forward + sync, not dataset loading. GPU-only = CUDA-event forward. "
+            "model = forward pass, inputs on the GPU. full = batching + copy to GPU + forward pass + copy back. "
             "Prewarm is UNTIMED and includes lazy compilation.\n"
             "All batch sizes use the same events (including the final short batch). "
             "Timed recompilation points are omitted.\n"
@@ -277,7 +272,7 @@ def render_pdf(report: dict[str, Any], path: Path) -> None:
         pdf.savefig(fig, bbox_inches="tight")
         plt.close(fig)
         has_nvml = any(
-            np.isfinite(stat(b, variant, "gpu_only", "mean_gpu_util_pct"))
+            np.isfinite(stat(b, variant, modes[0], "mean_gpu_util_pct"))
             for variant in variants for b in batches
         )
         if has_nvml:
@@ -289,7 +284,7 @@ def render_pdf(report: dict[str, Any], path: Path) -> None:
                 (panels[1, 1], "mean_power_w", "Device power", "W"),
             ):
                 for variant in variants:
-                    means = [stat(b, variant, "gpu_only", metric) for b in batches]
+                    means = [stat(b, variant, modes[0], metric) for b in batches]
                     ax.plot(batches, means, "o-", color=colors[variant], label=variant)
                 ax.set_title(name)
                 ax.set_ylabel(unit)
@@ -319,6 +314,7 @@ def main():
         "batch_sizes": args.batch_sizes,
         "num_events": args.num_events,
         "repeats": args.repeats,
+        "timing": args.timing,
         "warmup_iters": args.warmup_iters,
         "warmup_seq_len": args.warmup_seq_len,
         "pad_bin_size": args.pad_bin_size,
@@ -373,14 +369,15 @@ def main():
             "accuracy": ("Untimed B=1 reference outputs saved on CPU and compared per valid "
                          "ELEMENTWISE model output; classification logit MAE is not a physics metric. "
                          "Per-event and per-head errors and B=1 self-consistency diagnostics saved."),
-            "e2e": "CPU wall-clock H2D + forward + CUDA sync, excludes pre-pinning/CPU processing",
-            "gpu_only": "CUDA-event elapsed duration of forward; H2D copy happens outside timed interval",
+            "model": "CPU wall clock of the forward pass, inputs already on the GPU, CUDA sync before and after",
+            "full": ("CPU wall clock from separate events in CPU memory to predictions in CPU memory: padding and "
+                     "batching into a pinned buffer, copy to the GPU, forward pass, copy back; no disk reading"),
             "memory": "PyTorch peak allocator allocated/reserved per repeat; optional NVML physical device-wide VRAM used and utilization samples",
             "utilization": "NVML busy-time samples; NOT per-kernel SM occupancy; short sweeps can be under-sampled",
             "profiling": "Separate unmeasured profiler forward on first REAL batch; compile prewarm uses real events and masks",
             "compilation": "Prewarm wall time includes compilation and forward work; never misread profiler CompiledFxGraph as compile time",
             "batching": "All events included, including last short batch. Optional offline length-sorted batching reduces padding",
-            "throughput": "Observed sweep throughput is whole-sweep wall events/s; CUDA-event-only idealized throughput excludes CPU dispatch",
+            "throughput": "throughput_events_per_s = events / sum of the timed batch intervals",
         },
     }
     atomic_json(report, result_path)

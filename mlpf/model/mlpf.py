@@ -470,7 +470,8 @@ class CalorimeterNeighborhoodFeatures(nn.Module):
         time,
         subdetector,
     ):
-        divisor = 1 << scale
+        # The list lookup keeps the divisor a constant in torch.compile(dynamic=True); 1 << scale fails there.
+        divisor = [1 << i for i in range(self.NUM_SCALES)][scale]
         eta_bin = torch.div(fine_eta_bin, divisor, rounding_mode="floor")
         phi_bin = torch.div(fine_phi_bin, divisor, rounding_mode="floor")
         num_eta_bins = math.ceil((self.ETA_MAX - self.ETA_MIN) / (self.FINE_ANGULAR_BIN_SIZE * divisor))
