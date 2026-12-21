@@ -54,8 +54,8 @@ class Attention:
     fp8_scaling: str = "none"
     # FP8 only: fold a per-head Hadamard rotation into the projection weights.
     fp8_hadamard: bool = False
-    # FP8 only: split every event's keys into chunks of this many keys (virtual
-    # varlen batches) and merge them with an exact FP32 log-sum-exp combine; 0 = off.
+    # FP8 only: split every event's keys into chunks of about this many keys with FA3's
+    # num_splits (one call per event, combined in FP32); 0 = off.
     # Keeps the FP8 tensor-core P@V accumulation chains short (their precision
     # loss otherwise grows with the event size).
     fp8_kv_chunk: int = 0
@@ -187,8 +187,8 @@ _FLASH = (
     *(_flash_variant(3, "fp8", "float8_e4m3fn", fp8_scaling="static", fp8_kv_chunk=c,
                      fp8_v_center=vc,
                      suffix=(f"_kv{c}" if c else "") + {"none": "", "static": "_vcs", "dynamic": "_vcd"}[vc],
-                     extra_notes=f"; FP8 static per-head scales, split-KV chunks of {c or 'all'} keys "
-                                 f"(FP32 LSE combine), V-centering={vc}")
+                     extra_notes=f"; FP8 static per-head scales, keys split by {c or 'none'} "
+                                 f"(FA3 num_splits), V-centering={vc}")
       for c, vc in ((0, "static"), (0, "dynamic"), (1024, "dynamic"), (4096, "dynamic"))),
     _flash_variant(3, "bf16", "bfloat16"),
     _flash_variant(4, "fp16", "float16"),

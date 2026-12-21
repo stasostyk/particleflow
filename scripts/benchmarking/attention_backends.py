@@ -660,63 +660,27 @@ def _fp8_cast(t: torch.Tensor) -> torch.Tensor:
     return t.clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn).contiguous()
 
 
-def _kv_chunk_plan(cu: torch.Tensor, total: int, max_len: int, chunk: int):
-    """Split every sequence's keys into chunks of <= `chunk` keys, as virtual batches.
-
-    Virtual batch (b, j) = all queries of sequence b against key chunk j of b.
-    Keys stay in place (chunks of b are consecutive in the packed K/V), so only Q
-    is replicated. Everything is computed on the GPU, without a host sync.
-    """
-    n_chunks = -(-max_len // chunk)
-    cu = cu.long()
-    lengths = cu[1:] - cu[:-1]                                    # (B,)
-    j = torch.arange(n_chunks, device=cu.device)
-    k_starts = cu[:-1, None] + torch.minimum(j[None] * chunk, lengths[:, None])
-    cu_k = torch.cat([k_starts.reshape(-1), cu[-1:]]).to(torch.int32)
-    q_starts = n_chunks * cu[:-1, None] + j[None] * lengths[:, None]
-    cu_q = torch.cat([q_starts.reshape(-1), n_chunks * cu[-1:]]).to(torch.int32)
-    valid = j[None] * chunk < lengths[:, None]                    # (B, n_chunks)
-    seq = _sequence_ids(cu, total)                                # (T,)
-    pos_in_seq = torch.arange(total, device=cu.device) - cu[:-1][seq]
-    # Virtual position of (token t, chunk j): n_chunks*cu[b] + j*L_b + r.
-    pos = (n_chunks * cu[:-1][seq] + pos_in_seq)[:, None] + j[None] * lengths[seq][:, None]
-    # Source token of every virtual query row.
-    vseq = torch.repeat_interleave(torch.arange(lengths.numel(), device=cu.device),
-                                   n_chunks * lengths, output_size=n_chunks * total)
-    offset = torch.arange(n_chunks * total, device=cu.device) - n_chunks * cu[:-1][vseq]
-    src = cu[:-1][vseq] + offset % lengths[vseq]
-    return n_chunks, cu_q, cu_k, src, pos, valid[seq]
-
-
 @torch.compiler.disable
 @torch.no_grad()
-def _call_external_split_kv(backend, q, k, v, cu, max_len, chunk, descales=None):
-    """FP8 split-KV attention: short low-precision P@V chains, FP32 LSE combine.
+def _call_external_split_kv(backend, q, k, v, cu, chunk, descales=None):
+    """FP8 attention with FA3's own key splitting: about `chunk` keys per low-precision sum.
 
-    Same math as one kernel call (exact log-sum-exp merge, as in Flash-Decoding /
-    FA's num_splits), but every tensor-core accumulation chain covers at most
-    `chunk` keys instead of the whole event.
+    FA3 computes each split separately and combines them in FP32. It is called once per
+    event, because only its standard interface uses num_splits as given; the varlen one
+    treats it as an upper limit and usually does not split.
     """
-    kernel, _ = _get_kernel(backend)
-    total, heads, dim = q.shape
-    n_chunks, cu_q, cu_k, src, pos, valid = _kv_chunk_plan(cu, total, max_len, chunk)
-    q_virtual = q.view(torch.uint8).index_select(0, src).view(q.dtype)
-    extra = {}
-    if descales is not None:
-        extra = dict(zip(_fp8_descale_names(backend),
-                         (d.repeat_interleave(n_chunks, dim=0).contiguous() for d in descales)))
-    with torch.profiler.record_function(f"mlpf_external_{backend}_native_varlen"):
-        out_v, lse_v = kernel(q_virtual, k, v, cu_seqlens_q=cu_q, cu_seqlens_k=cu_k,
-                              max_seqlen_q=max_len, max_seqlen_k=min(chunk, max_len),
-                              causal=False, return_attn_probs=True, **extra)
-    lse = lse_v.t()[pos]                                          # (T, n_chunks, H)
-    lse = torch.where(valid[..., None], lse, float("-inf"))
-    weights = torch.softmax(lse, dim=1)                           # (T, n_chunks, H)
-    out = torch.zeros((total, heads, dim), dtype=torch.float32, device=q.device)
-    for c in range(n_chunks):
-        part = out_v.index_select(0, pos[:, c]).float()
-        out += torch.where(valid[:, c, None, None], part, 0.0) * weights[:, c, :, None]
-    return out
+    if backend != "fa3":
+        raise ValueError(f"{backend}: key splitting is only supported for fa3")
+    from flash_attn_3.flash_attn_interface import flash_attn_func
+    names, offsets, outputs = _fp8_descale_names(backend), _host_offsets(cu), []
+    with torch.profiler.record_function(profiler_scope(backend)):
+        for i, (start, end) in enumerate(zip(offsets[:-1], offsets[1:])):
+            extra = {} if descales is None else {
+                name: d[i:i + 1].contiguous() for name, d in zip(names, descales)}
+            num_splits = min(256, -(-(end - start) // chunk))  # 256: FA3's maximum
+            outputs.append(flash_attn_func(q[None, start:end], k[None, start:end], v[None, start:end],
+                                           num_splits=num_splits, **extra)[0])
+    return outputs[0] if len(outputs) == 1 else torch.cat(outputs)
 
 
 @torch.compiler.disable
@@ -786,7 +750,7 @@ def run_packed_attention(backend, dtype, q, k, v, cu_q, cu_k, max_q, max_k, fp8_
         chunk = int(options.get("kv_chunk") or 0)
         if chunk > 0 and max_k > chunk:
             # Self-attention only (the MLPF layer checks cu_q is cu_k before calling).
-            output = _call_external_split_kv(backend, q_low, k_low, v_low, cu_q, max_q, chunk, descales)
+            output = _call_external_split_kv(backend, q_low, k_low, v_low, cu_q, chunk, descales)
         else:
             output = _call_external(backend, q_low, k_low, v_low, cu_q, cu_k, max_q, max_k, descales)
         output = output.to(q.dtype)

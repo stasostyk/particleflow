@@ -66,7 +66,7 @@ def main():
     q, k, v = (torch.randn(T, 16, 16, device=device) for _ in range(3))
     ref16 = ab._call_external("fa3", q.half(), k.half(), v.half(), cu, cu, max(lens), max(lens)).float()
     for chunk in (256, 1000, 2048):
-        sp = ab._call_external_split_kv("fa3", q.half(), k.half(), v.half(), cu, max(lens), chunk).float()
+        sp = ab._call_external_split_kv("fa3", q.half(), k.half(), v.half(), cu, chunk).float()
         print(f"[exactness fp16] chunk={chunk}: rel diff split vs unsplit = {rel(sp, ref16):.2e}, "
               f"finite={bool(torch.isfinite(sp).all())}", flush=True)
     exact32 = torch.cat([attention_fp32(q[a:b], k[a:b], v[a:b]) for a, b in zip(cu[:-1].tolist(), cu[1:].tolist())])
