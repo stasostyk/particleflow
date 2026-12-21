@@ -1072,16 +1072,15 @@ def student_ci(values: list[float]) -> dict[str, float]:
 
 
 def compile_model(model, mode: str, dynamic: bool | None):
-    """torch.compile, except for the set decoder's slot seeding and hit pooling.
+    """torch.compile, except for the set decoder, which runs eagerly.
 
-    Their tensor sizes depend on the data (unique, nonzero), and with dynamic shapes PyTorch 2.11
-    fails to generate code for them at some input sizes. They run eagerly, like dense_to_jagged
-    and the external attention kernels.
+    With dynamic shapes, PyTorch 2.11 fails to generate code for its slot seeding and hit pooling
+    (data-dependent tensor sizes) at some input sizes, and its compiled remainder can silently
+    return wrong predictions.
     """
     decoder = getattr(model, "set_decoder", None)
-    for method in ("_input_conditioned_queries", "_group_hits"):
-        if hasattr(decoder, method):
-            setattr(decoder, method, torch.compiler.disable(getattr(decoder, method)))
+    if decoder is not None:
+        decoder.forward = torch.compiler.disable(decoder.forward)
     return torch.compile(model, mode=mode, dynamic=dynamic)
 
 
