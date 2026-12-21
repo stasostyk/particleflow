@@ -439,8 +439,6 @@ def forward(model: torch.nn.Module, variant: Variant, x: torch.Tensor,
     if mask.dtype != torch.bool:
         raise TypeError(f"{variant.name}: benchmark requires bool mask")
     dtype, autocast = model_precision(variant)
-    if not autocast and not variant.precision.keep_fp32:
-        x = x.to(dtype)  # FP32 parts need FP32 inputs; cast_layer_inputs lowers x elsewhere.
     with attention_context(variant), torch.autocast(x.device.type, dtype=dtype, enabled=autocast):
         out = (variant.forward_fn(model, x, mask) if variant.forward_fn is not None
                else model(x, mask))

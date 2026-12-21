@@ -105,6 +105,8 @@ def main() -> int:
     p.add_argument("--smoke", action="store_true")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--outdir", type=Path)
+    p.add_argument("--rows", nargs="+", metavar="PRECISION",
+                   help="graphs 1 and 2: only these model_precisions, e.g. fp16_model bf16_model")
     args = p.parse_args()
 
     folder = BENCH / "experiments" / args.experiment
@@ -123,11 +125,15 @@ def main() -> int:
             settings[key] = max(settings[key], *settings["batch_sizes"])
 
     if study == "precision_study":
+        if unknown := set(args.rows or ()) - set(cfg["model_precisions"].values()):
+            raise SystemExit(f"--rows: not in config.yaml: {sorted(unknown)}")
         # BF16 rows use the BF16 kernel, all others the FP16 one.
         rows = [[label, variant_name(cfg["attention"]["bf16" if x.startswith("bf16") else "fp16"], x)]
-                for label, x in cfg["model_precisions"].items()]
+                for label, x in cfg["model_precisions"].items() if not args.rows or x in args.rows]
         variants = [v for _, v in rows]
     else:
+        if args.rows:
+            raise SystemExit("--rows is only for the model precision graphs")
         variants = [variant_name(a, cfg["model_precision"]) for a in cfg["attention"][args.platform]]
     if len(set(variants)) != len(variants) or not variants:
         raise SystemExit(f"config.yaml: empty or repeated variants: {variants}")

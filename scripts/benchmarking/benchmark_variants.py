@@ -23,7 +23,8 @@ class Precision:
     """Precision of everything except the attention kernel (Attention.kernel_dtype).
 
     model_dtype  "float32" (default), "float16" or "bfloat16".
-    autocast     False: weights, buffers and inputs are cast to model_dtype ("full" cast).
+    autocast     False: weights and buffers are cast to model_dtype ("full" cast); the model gets
+                 FP32 inputs and each layer casts its own.
                  True: weights and inputs stay FP32 and torch.autocast(model_dtype) picks
                  the dtype per operation, as in MLPF training.
     allow_tf32   TF32 for FP32 linear algebra only.
@@ -203,7 +204,7 @@ _EXTERNAL = (*_FLASH, *_SAGE)
 def _model_precision_variants(v: Variant) -> tuple[Variant, ...]:
     """The same attention kernel with the rest of the model in the kernel's dtype.
 
-    <name>_model:    full cast of weights, buffers and inputs.
+    <name>_model:    full cast of weights and buffers; every layer casts its own inputs.
     <name>_autocast: FP32 weights and inputs under torch.autocast.
     Each also with parts kept in FP32: _cls32 (classification heads), _heads32 (all output
     heads), _enc32 (input encoder and hence the residual stream), _io32 (_heads32 + _enc32).

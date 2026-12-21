@@ -184,14 +184,10 @@ def measure_timing(args, cfg, variant) -> dict:
                          **{k: v and v["mean"] for k, v in timing["summary"].items()},
                          "memory_at_start": result["memory_at_start"]}
         accuracy = result["accuracy"]  # Kept: the largest batch size.
-    # A full cast also rounds the inputs, which can reorder the output slots of the set decoder.
-    precision = report["variant_specs"][variant]["precision"]
-    reordered = (precision["model_dtype"] != "float32" and not precision["autocast"]
-                 and not precision["keep_fp32"])
     return {"events_per_s": rates,
             "output_error": {"value": accuracy["mae"], "by_head": accuracy["mae_by_head"],
                              "invalid_values": sum(accuracy["invalid_by_head"].values()),
-                             "batch_size": cfg["batch_sizes"][-1], "slot_order_may_differ": reordered},
+                             "batch_size": cfg["batch_sizes"][-1]},
             "events_sha256": report["worker_metadata"][variant]["dataset_fingerprint_sha256"]}
 
 
@@ -245,13 +241,9 @@ def markdown(report) -> str:
     for row in report["rows"]:
         timing, error, jets = row["events_per_s"], row["output_error_vs_fp32"], row["jets_matching_fp32"]
         cells = [f"{timing[str(b)]['mean']:.1f}" if timing else "failed" for b in sizes]
-        cells.append(f"{error['value']:.4f}" + ("*" if error["slot_order_may_differ"] else "")
-                     if error else "failed")
+        cells.append(f"{error['value']:.4f}" if error else "failed")
         cells.append(f"{100 * jets['value']:.1f} ± {100 * jets['error']:.1f}%" if jets else "failed")
         lines.append(f"| {row['rest_of_model']} | " + " | ".join(cells) + " |")
-    if any((row["output_error_vs_fp32"] or {}).get("slot_order_may_differ") for row in report["rows"]):
-        lines += ["", "\\* Not comparable: a full cast can reorder the model's output slots, "
-                      "which are compared by position. Use the jet column."]
     return "\n".join(lines) + "\n"
 
 
