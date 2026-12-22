@@ -28,8 +28,14 @@ mkdir -p logs_slurm
 uv sync --project envs/ort-gpu
 ```
 
-This installs PyTorch and FlashAttention 2. Then download the models and 2500 test events of each
-dataset (about 4 GB), on a node with internet access. Repeating the command resumes it.
+This installs PyTorch and FlashAttention 2. Then download the models and 8192 test events of each
+dataset (about 10 GB), on a node with internet access. Repeating the command resumes it, and an
+earlier download of 2500 events is completed by adding the missing shards.
+
+In graphs 1-6 the timed event counts are powers of two, so every timed batch is full: 8192 events
+(graphs 1 and 5), 1024 (graph 6) or 512 (graph 2); the input-length graphs 3 and 4 choose 128 events
+per size bin from 8192 scanned ones. The valid-truth graphs 7-9 are about correctness, not speed,
+and keep 2500 events. The jet comparisons (physics) use the first 2500 events in every graph.
 
 ```
 python3 scripts/benchmarking/shared/download_full_inputs.py DATA_DIR

@@ -21,8 +21,8 @@ run      Writes <outdir>/precision_table.json and .md. Every row is measured in 
 compare  Puts several JSON files side by side and warns if their code, inputs or settings differ.
 
 Inputs: <run-dir>/checkpoints/best.pth and <run-dir>/model_kwargs.pkl of
-colliderml_track_cluster_attention_seed12345_20261202_080056_478292, and at least the first 2,500 test
-events of colliderml_ttbar_full/1:1.0.0 (tuning/cineca/download_full_inputs.sh). Their hashes are checked, so
+colliderml_track_cluster_attention_seed12345_20261202_080056_478292, and at least the first 8192 test
+events of colliderml_ttbar_full/1:1.0.0 (shared/download_full_inputs.py). Their hashes are checked, so
 all clusters measure the same model on the same events.
 Needs an NVIDIA GPU supported by FlashAttention-2: Ampere, Ada, Hopper or Blackwell.
 """
@@ -42,7 +42,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 SCHEMA = 1
 REFERENCE = "fp32_efficient"
-DATASET, SPLIT = "colliderml_ttbar_full/1:1.0.0", "test[:2500]"
+DATASET, SPLIT = "colliderml_ttbar_full/1:1.0.0", "test[:8192]"
 # (row name, variant of benchmark_variants.py)
 ROWS = [("FP32", "flash_attention_2_fp16"),
         ("TF32", "flash_attention_2_fp16_tf32"),

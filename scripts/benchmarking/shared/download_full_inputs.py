@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Download the ColliderML benchmark models and the first few thousand test events of their datasets.
 
-    scripts/benchmarking/shared/download_full_inputs.py DEST [--num-events 2500]
+    scripts/benchmarking/shared/download_full_inputs.py DEST [--num-events 8192]
 
-DEST is required and differs per cluster (project or scratch storage). About 4 GB in total:
+DEST is required and differs per cluster (project or scratch storage). About 10 GB in total (8192 events):
 
     DEST/colliderml/<run>/                 best.pth, model_kwargs.pkl and configs of each model
     DEST/colliderml_ttbar_full/1/1.0.0/    test events of track_cluster and track_calohit
@@ -11,7 +11,7 @@ DEST is required and differs per cluster (project or scratch storage). About 4 G
     DEST/colliderml_ttbar_nopu_pf/1/1.5.0/ test events of pf_cluster, with valid truth phi
 
 The TFDS metadata still describes the complete datasets, so read only the downloaded
-events: --data-dir DEST --dataset colliderml_ttbar_full/1:1.0.0 --split "test[:2500]".
+events: --data-dir DEST --dataset colliderml_ttbar_full/1:1.0.0 --split "test[:8192]".
 
 Standard library only (Python >= 3.8), except that pf_cluster needs PyYAML: run it with any python3 on a node with internet access.
 Files are verified by size and, for large files, SHA-256. Repeating the command resumes it,
@@ -130,7 +130,7 @@ def shards_for(dataset, info, num_events):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("dest", type=Path, metavar="DEST", help="Download directory (required, no default)")
-    parser.add_argument("--num-events", type=int, default=2500,
+    parser.add_argument("--num-events", type=int, default=8192,
                         help="Test events to download, rounded up to whole shards (default: %(default)s)")
     parser.add_argument("--models", nargs="+", choices=tuple(MODELS), default=tuple(MODELS))
     args = parser.parse_args()

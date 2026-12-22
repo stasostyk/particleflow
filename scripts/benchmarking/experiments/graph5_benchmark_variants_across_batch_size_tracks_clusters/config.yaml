@@ -3,7 +3,7 @@ title: "Attention implementations across batch sizes, tracks + clusters"
 study: batch_sizes
 model_run: colliderml_track_cluster_attention_seed12345_20261202_080056_478292
 dataset: colliderml_ttbar_full/1:1.0.0
-split: "test[:2500]"          # the events that download_full_inputs.py fetches
+split: "test[:8192]"          # the events that download_full_inputs.py fetches (--num-events 8192)
 reference: fp32_efficient     # FP32 with PyTorch's memory-efficient attention; the only one supported
 
 # Precision of everything except the backbone attention: tf32 or fp32. Without FP8 attention also
@@ -35,8 +35,8 @@ attention:
     - sage_attention_2pp_fp16
 
 settings:
-  batch_sizes: [1, 2, 4, 8, 16, 32, 64]
-  num_events: 2500              # of the 2500 test events
+  batch_sizes: [1, 2, 4, 8, 16, 32, 64, 128, 256]
+  num_events: 8192              # of the 8192 test events; a power of two, so every batch is full
   repeats: 3
   timing: [model, full]         # model: forward pass only; full: also batching and copies to/from the GPU
   warmup_iters: 3
@@ -48,4 +48,7 @@ settings:
     num_events: 2500
     batch_size: 16
 
-platform_settings: {}           # changes on one machine, e.g. openlab_l4: {batch_sizes: [1, 2, 4, 8]}
+platform_settings:              # changes to the settings on one machine
+  # GPUs under 80 GB stop at 64: already near saturation there, and 256 needs about 20 GB
+  leonardo_a100: {batch_sizes: [1, 2, 4, 8, 16, 32, 64]}   # 64 GB
+  openlab_l4: {batch_sizes: [1, 2, 4, 8, 16, 32, 64]}      # 24 GB

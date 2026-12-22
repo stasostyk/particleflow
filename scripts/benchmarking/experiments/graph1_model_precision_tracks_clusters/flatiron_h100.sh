@@ -5,7 +5,7 @@
 #SBATCH --job-name=graph1_flatiron_h100
 #SBATCH --partition=gpu
 #SBATCH --constraint=h100-80gb
-#SBATCH --time=8:00:00
+#SBATCH --time=16:00:00
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1
 #SBATCH --cpus-per-task=8

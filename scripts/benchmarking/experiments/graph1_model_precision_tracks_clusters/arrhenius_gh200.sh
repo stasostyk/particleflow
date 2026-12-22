@@ -5,7 +5,7 @@
 #SBATCH --job-name=graph1_arrhenius_gh200
 #SBATCH --partition=gpu
 #SBATCH --account=ehpc-ben-2026b12-038-gpu
-#SBATCH --time=8:00:00
+#SBATCH --time=16:00:00
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1
 #SBATCH --cpus-per-task=72  # the whole superchip: no other job shares its CPU

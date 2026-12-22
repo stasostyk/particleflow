@@ -4,7 +4,7 @@ title: "Input length, real events, tracks + calorimeter hits"
 study: input_length
 model_run: colliderml_track_calohit_attention_seed12345_20261206_110139_717711
 dataset: colliderml_ttbar_full/1:1.0.0
-split: "test[:2500]"          # the events that download_full_inputs.py fetches
+split: "test[:8192]"          # the events that download_full_inputs.py fetches (--num-events 8192)
 reference: fp32_efficient     # FP32 with PyTorch's memory-efficient attention; the only one supported
 
 # Precision of everything except the backbone attention: tf32 or fp32. Without FP8 attention also
@@ -36,12 +36,12 @@ attention:
     - sage_attention_2pp_fp16
 
 settings:
-  scan_events: 2500             # events whose size is read to choose the ones below
+  scan_events: 8192             # events whose size is read to choose the ones below
   num_points: 20                # equal-width size bins from the smallest to the largest event
-  events_per_point: 100         # events per bin, closest to its centre (rare sizes have fewer)
+  events_per_point: 128         # events per bin, closest to its centre (rare sizes have fewer)
   calibration_events: 32        # other events, for the FP8 scales
   repeats: 3                   # timed passes over the events of each point
   pad_bin_size: 8
   compile: true                 # torch.compile(dynamic=True); the FP32 reference is never compiled
 
-platform_settings: {}           # changes on one machine, e.g. openlab_l4: {events_per_point: 50}
+platform_settings: {}           # changes on one machine, e.g. openlab_l4: {events_per_point: 64}

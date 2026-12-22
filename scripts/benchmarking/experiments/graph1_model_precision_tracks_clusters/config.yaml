@@ -3,7 +3,7 @@ title: "Model precision, tracks + clusters"
 study: precision_study
 model_run: colliderml_track_cluster_attention_seed12345_20261202_080056_478292
 dataset: colliderml_ttbar_full/1:1.0.0
-split: "test[:2500]"          # the events that download_full_inputs.py fetches
+split: "test[:8192]"          # the events that download_full_inputs.py fetches (--num-events 8192)
 reference: fp32_efficient     # FP32 with PyTorch's memory-efficient attention; the only one supported
 
 attention:
@@ -25,7 +25,7 @@ model_precisions:               # row name: precision of the rest of the model
 
 settings:
   batch_sizes: [1, 16, 64]
-  timing_events: 2500           # of the 2500 test events
+  timing_events: 8192           # of the 8192 test events; a power of two, so every batch is full
   repeats: 3
   physics_events: 2500          # events of the jet comparison with FP32
   physics_batch_size: 16
