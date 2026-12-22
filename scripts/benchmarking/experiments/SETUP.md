@@ -80,7 +80,8 @@ How the placement is enforced differs per machine:
 | Machine | Cores next to the GPU | Memory next to the GPU |
 |---|---|---|
 | Arrhenius, GH200 | `#SBATCH --gres-flags=enforce-binding` in the job scripts | `numactl --cpunodebind=N --membind=N`, added by `run_experiment.sh` |
-| Leonardo, Flatiron | not set yet: see below | not set yet: see below |
+| Flatiron | `#SBATCH --gres-flags=enforce-binding` in the job scripts | `numactl --membind=N` (N = the GPU's NUMA node), added by `run_experiment.sh` |
+| Leonardo | not set yet: see below | not set yet: see below |
 | openlab | not set yet: see below | not set yet: see below |
 
 **Arrhenius.** A job gets one of the node's four superchips: 72 cores, their GPU and their
@@ -89,6 +90,12 @@ memory. `--gres-flags=enforce-binding` makes Slurm give only the cores of the GP
 `numactl`. If the cores, the GPU's cores and the NUMA node do not agree, or `numactl` is missing,
 it prints `WARNING: not bound to one superchip` and runs without binding; `membind` in `run.json`
 is then `none`.
+
+**Flatiron.** The nodes have two sockets of 32 cores, with GPUs on both (`Gres=gpu:...(S:0-1)`).
+`--gres-flags=enforce-binding` gives the job only cores of its GPU's socket (8 cores, well below
+32). `run_experiment.sh` reads the GPU's cores and NUMA node from `nvidia-smi topo -m`, checks that all
+of the job's cores are among them and starts the run with `numactl --membind=N`. If they are not, the
+job stops with an `ERROR` (`MLPF_ALLOW_UNBOUND=1` runs it anyway, without binding; `--dry-run` never stops).
 
 **Other Slurm machines.** Check first whether Slurm knows which socket each GPU belongs to, and
 which cores and NUMA node belong to the GPU:
@@ -226,7 +233,25 @@ sbatch --exclude=A $J --timing-only --outdir ${D}_repeat1            # once the 
 sbatch --exclude=A,B $J --timing-only --outdir ${D}_repeat2          # once repeat 1 runs on node B
 ```
 
-`--exclude` needs the nodes, so submit each repeat once the previous job has started. Each repeat
+`--exclude` needs the nodes, so submit each repeat once the previous job has started.
+`shared/submit_three_nodes.sh` does this for any number of graphs, checking the queue every 2 minutes.
+Start it on a login node inside `tmux`; its log lists the jobs and nodes:
+
+```
+scripts/benchmarking/shared/submit_three_nodes.sh flatiron_h100 all              # every graph
+scripts/benchmarking/shared/submit_three_nodes.sh flatiron_a100 graph1_model_precision_tracks_clusters
+SAME_NODE=1 scripts/benchmarking/shared/submit_three_nodes.sh flatiron_h200 all  # only one H200 node
+```
+
+On Flatiron only one H200 node (4 GPUs) is in partition `gpu`, so its three runs share that node:
+`SAME_NODE=1` submits all three at once, without `--exclude`, and Slurm picks the GPUs. `run.json`
+records which GPU each run used (`placement.gpu_uuid`), and `combine_three_nodes.py` says whether the
+three runs were on different GPUs. State in the methodology that the H200 spread is between runs on
+one node, not between nodes.
+
+`shared/combine_three_nodes.py FULL_RUN REPEAT1 REPEAT2` writes `combined.json` and `combined.md`
+(events/s and latency as median [min, max]; speedups computed per run, then the median), and warns
+if the hosts repeat or memory was not bound. Each repeat
 must get the same placement as the full run (section 1): check `placement` in its `run.json`.
 
 On openlab there is only one machine per GPU type. If it has several GPUs of that type, repeat on

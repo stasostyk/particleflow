@@ -10,6 +10,7 @@
 #SBATCH --ntasks-per-node=1
 #SBATCH --cpus-per-task=8
 #SBATCH --gres=gpu:1
+#SBATCH --gres-flags=enforce-binding  # only cores of the GPU's socket; memory: run_experiment.sh
 #SBATCH --mem=64G
 #SBATCH --output=logs_slurm/log_%x_%j.out
 #SBATCH --error=logs_slurm/log_%x_%j.err

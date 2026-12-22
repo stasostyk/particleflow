@@ -47,13 +47,26 @@ fi
 
 # Where the job runs: its cores, the cores attached to its GPU, and their NUMA node. On Arrhenius the
 # process and its memory are bound to the GPU's superchip (with --gres-flags=enforce-binding in the job).
+# On Flatiron, Slurm gives cores of the GPU's socket (--gres-flags=enforce-binding in the job) and the
+# memory is bound to the GPU's NUMA node; a job whose cores are not all on that socket stops, unless
+# MLPF_ALLOW_UNBOUND=1.
+expand_cpus() {  # "0-3,8" -> "0 1 2 3 8"
+    local part; local -a parts; IFS=, read -ra parts <<< "$1"
+    for part in "${parts[@]}"; do [[ "$part" == *-* ]] && seq -s ' ' "${part%-*}" "${part#*-}" || echo "$part"; done | tr '\n' ' '
+}
+cpus_within() {  # every core of $1 is also in $2
+    local cpu all=" $(expand_cpus "$2") "
+    for cpu in $(expand_cpus "$1"); do [[ "$all" == *" $cpu "* ]] || return 1; done
+}
 NUMA=()
 CPUS=$(awk '/^Cpus_allowed_list/{print $2}' /proc/self/status)
 FIRST=${CPUS%%[-,]*}
 NODE=$(basename "$(ls -d /sys/devices/system/cpu/cpu$FIRST/node[0-9]* 2>/dev/null | head -n1)" 2>/dev/null); NODE=${NODE#node}
 NODE_CPUS=$([[ -n "$NODE" ]] && cat /sys/devices/system/node/node$NODE/cpulist || true)
 GPU="GPU${CUDA_VISIBLE_DEVICES:-0}"; GPU="${GPU%%,*}"; [[ "$GPU" =~ ^GPU[0-9]+$ ]] || GPU=GPU0   # GPU0 inside a Slurm job
-GPU_CPUS=$(nvidia-smi topo -m 2>/dev/null | awk -v g="$GPU" '$1==g{for (i=2; i<=NF; i++) if ($i ~ /^[0-9]+([-,][0-9]+)*$/) {print $i; exit}}' || true)
+# GPU row of "nvidia-smi topo -m": ... CPU Affinity, NUMA Affinity, GPU NUMA ID
+read -r GPU_CPUS GPU_NUMA < <(nvidia-smi topo -m 2>/dev/null | awk -v g="$GPU" '$1==g{for (i=2; i<NF; i++) if ($i ~ /^[0-9]+([-,][0-9]+)*$/) {print $i, $(i+1); exit}}') || true
+GPU_UUID=$(nvidia-smi --query-gpu=uuid --format=csv,noheader -i "${GPU#GPU}" 2>/dev/null || true)  # which physical GPU
 MEMBIND=none
 if [[ "$PLATFORM" == arrhenius_gh200 ]]; then
     if [[ -n "$NODE" && "$CPUS" == "$NODE_CPUS" && "$CPUS" == "$GPU_CPUS" ]] && command -v numactl > /dev/null; then
@@ -61,8 +74,16 @@ if [[ "$PLATFORM" == arrhenius_gh200 ]]; then
     else
         echo "WARNING: not bound to one superchip: cores $CPUS, GPU cores ${GPU_CPUS:-?}, NUMA node ${NODE:-?} ($NODE_CPUS)" >&2
     fi
+elif [[ "$PLATFORM" == flatiron_* ]]; then
+    if [[ -n "${GPU_CPUS:-}" && "${GPU_NUMA:-}" =~ ^[0-9]+$ ]] && cpus_within "$CPUS" "$GPU_CPUS" && command -v numactl > /dev/null; then
+        NUMA=(numactl --membind="$GPU_NUMA"); MEMBIND="$GPU_NUMA"
+    else
+        echo "ERROR: cores $CPUS are not all next to the GPU (cores ${GPU_CPUS:-?}, NUMA node ${GPU_NUMA:-?})," \
+             "or numactl is missing. Submit with --gres-flags=enforce-binding; MLPF_ALLOW_UNBOUND=1 runs anyway." >&2
+        [[ "${MLPF_ALLOW_UNBOUND:-}" == 1 || " $* " == *" --dry-run "* ]] || exit 1
+    fi
 fi
-export MLPF_PLACEMENT="{\"host\": \"$(hostname -s)\", \"cpus\": \"$CPUS\", \"gpu_cpus\": \"${GPU_CPUS:-unknown}\", \"numa_node\": \"${NODE:-unknown}\", \"numa_node_cpus\": \"${NODE_CPUS:-unknown}\", \"membind\": \"$MEMBIND\"}"
+export MLPF_PLACEMENT="{\"host\": \"$(hostname -s)\", \"cpus\": \"$CPUS\", \"gpu\": \"$GPU\", \"gpu_uuid\": \"${GPU_UUID:-unknown}\", \"gpu_cpus\": \"${GPU_CPUS:-unknown}\", \"gpu_numa_node\": \"${GPU_NUMA:-unknown}\", \"numa_node\": \"${NODE:-unknown}\", \"numa_node_cpus\": \"${NODE_CPUS:-unknown}\", \"membind\": \"$MEMBIND\"}"
 echo "Placement: $MLPF_PLACEMENT"
 
 CODE=$(mktemp -d "$TMP/mlpf_code_${SLURM_JOB_ID:-local}_XXXX"); trap 'rm -rf "$CODE"' EXIT
