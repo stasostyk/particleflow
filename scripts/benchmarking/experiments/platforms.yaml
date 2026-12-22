@@ -1,6 +1,6 @@
 # The machines of all experiments. Environment variables are expanded on the machine.
 #   sm        GPU architecture; a run stops if the GPU is a different one
-#   data_dir  folder that contains colliderml_ttbar_full/
+#   data_dir  folder that contains colliderml_ttbar_full/ and colliderml_ttbar_nopu_pf/
 #   runs_dir  folder that contains the model runs (model_run in config.yaml)
 # Models and data: scripts/benchmarking/shared/download_full_inputs.py DATA_DIR
 leonardo_a100:

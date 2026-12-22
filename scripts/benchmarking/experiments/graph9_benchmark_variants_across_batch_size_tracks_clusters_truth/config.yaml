@@ -1,0 +1,54 @@
+# Graph 9: throughput, latency and accuracy of the attention implementations against batch size.
+# The v3.3.0 track + cluster model on its own dataset, whose truth phi is valid, so jets are compared
+# with the generator jets instead of the FP32 model.
+title: "Attention implementations across batch sizes, tracks + clusters, valid truth"
+study: batch_sizes
+model_run: colliderml_pf_attention_seed12345_20261121_212711_115931
+dataset: colliderml_ttbar_nopu_pf/1:1.5.0
+split: "test[:2500]"          # the events that download_full_inputs.py fetches
+reference: fp32_efficient     # FP32 with PyTorch's memory-efficient attention; the only one supported
+truth: genjets                # jets of the dataset that the predicted jets are matched to
+
+# Precision of everything except the backbone attention: tf32 or fp32. Without FP8 attention also
+# fp16_model, fp16_autocast, fp16_model_enc32, ... (names in benchmark_variants.py).
+model_precision: tf32
+
+# Attention implementations per machine (names in benchmark_variants.py).
+attention:
+  leonardo_a100: &a100
+    - flash_attention_2_fp16
+    - sage_attention_2_fp16pv_fp16      # SA2 for Ampere (INT8 QK, FP16 PV), one call per event
+    - sage_attention_varlen_fp16        # Sage varlen (INT8 QK per block, FP16 PV), one call per batch
+  flatiron_a100: *a100
+  flatiron_h100: &hopper
+    - flash_attention_2_fp16            # same kernel as on the A100, for comparison with FA3
+    - flash_attention_3_fp16
+    - flash_attention_3_fp8_static      # FP8 with static scales
+    - flash_attention_3_fp8_kv4096_vcd  # more accurate FP8: about 4096 keys per sum, V centered per event
+    - sage_attention_2_fp8pv_fp16       # SA2 for Hopper (INT8 QK, FP8 PV), one call per event
+    - sage_attention_varlen_fp16        # Sage varlen (INT8 QK per block, FP16 PV), one call per batch
+  flatiron_h200: *hopper
+  arrhenius_gh200: *hopper
+  openlab_rtx6000:
+    - flash_attention_2_fp16
+    - sage_attention_2pp_fp16           # SA2++
+    - sage_attention_3_fp16             # SA3 needs head_dim 64 or 128, this model has 32: skipped with a warning
+  openlab_l4:
+    - flash_attention_2_fp16
+    - sage_attention_2pp_fp16
+
+settings:
+  batch_sizes: [1, 2, 4, 8, 16, 32, 64]
+  num_events: 2500              # of the 2500 test events
+  repeats: 3
+  timing: [model, full]         # model: forward pass only; full: also batching and copies to/from the GPU
+  warmup_iters: 3
+  warmup_seq_len: 1584
+  pad_bin_size: 8
+  compile: true                 # torch.compile(dynamic=True); the FP32 reference is never compiled
+  physics:                      # jets compared with the generator jets
+    enabled: true
+    num_events: 2500
+    batch_size: 16
+
+platform_settings: {}           # changes on one machine, e.g. openlab_l4: {batch_sizes: [1, 2, 4, 8]}

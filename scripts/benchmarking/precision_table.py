@@ -64,6 +64,7 @@ SMOKE = {**CONFIG, "batch_sizes": [1, 4], "timing_events": 8, "repeats": 2, "phy
 EXPECTED_FILES = {"checkpoint": "96c5101284db49d11a6be509616a0e744a4c981e59daa6e144167ac6eabb4574",
                   "model_kwargs": "2ace11a3a090dc57c0db44587111a2c74a65aec77fd6aa9ea3e44ae65224095c"}
 MODEL, ATTENTION = "track+cluster, no pileup", "FlashAttention-2 (kernel dtype per row)"
+TRUTH = None  # Jets are compared with the FP32 model, or with this truth collection of the dataset ("genjets").
 EXPECTED_EVENTS = {256: "6ac6e53d3eb82c7e330ed3572d1c0690a38c19aa9a6081264b94875a28effec2",
                    1000: "936769bd86dbbf677accccb4582a09384215f1849791ec95cf6b4437e70595ee"}
 
@@ -131,7 +132,7 @@ def system_info() -> dict:
 def code_info() -> dict:
     """Hash of the code that runs, and the git state of the current directory (the repository)."""
     names = ["precision_table.py", "benchmark.py", "benchmark_worker.py", "benchmark_variants.py",
-             "benchmark_physics.py", "attention_backends.py", "set_decoder_attention.py"]
+             "benchmark_physics.py", "benchmark_physics_truth.py", "attention_backends.py", "set_decoder_attention.py"]
     # Only importable modules: a stray file such as new-mlpf.py cannot affect the results.
     files = [HERE / n for n in names] + [ROOT / "mlpf" / "jet_utils.py"] + sorted(
         f for f in (ROOT / "mlpf" / "model").glob("*.py") if f.stem.isidentifier())
@@ -211,6 +212,35 @@ def measure_physics(args, cfg, variant) -> None:
             args.outdir / "logs" / f"physics_{variant}.log")
 
 
+def truth_matching(args, cfg, variants) -> tuple[dict, dict]:
+    """Fraction of the dataset's truth jets that have a matching jet, also for the FP32 reference."""
+    import math
+
+    import benchmark_physics as P
+    import benchmark_physics_truth as T
+    names = [REFERENCE, *variants]
+    truth, _, fingerprint, bad_phi, classes = T.load_truth(
+        {"checkpoint": str(args.run_dir / "checkpoints/best.pth"), "model_kwargs": str(args.run_dir / "model_kwargs.pkl"),
+         "data_dir": str(args.data_dir), "dataset": DATASET, "split": SPLIT, "num_events": cfg["physics_events"],
+         "pad_bin_size": cfg["pad_bin_size"], "fixed_seq_len": None}, TRUTH)
+    if bad_phi:
+        raise RuntimeError(f"{bad_phi:.1%} of the target particles of {DATASET} have no valid phi")
+    r = P.compute_jets(names, args.outdir / "physics" / "data", P.colliderml_dataset(DATASET),
+                       reference=TRUTH, reference_jets=truth)
+    if r["ref_meta"]["dataset_fingerprint_sha256"] != fingerprint:
+        raise RuntimeError("The predictions were made on different events than the truth")
+    summary = T.summarize(r, names)
+    T.add_class_accuracy(summary, r, names, classes)
+
+    def finite(x):  # NaN (no matched jets) is not valid JSON.
+        if isinstance(x, dict):
+            return {k: finite(v) for k, v in x.items()}
+        return None if isinstance(x, float) and not math.isfinite(x) else x
+    out = {v: {**summary[v]["matched_fraction"], "details": finite(summary[v])} for v in names}
+    return out, {"reference": TRUTH, "truth_jets": int(truth["counts"].sum()), "jet_pt_min_gev": float(r["ptcut"]),
+                 "match_delta_r": float(r["dr"]), "events_sha256": fingerprint}
+
+
 def jet_matching(args, variants) -> tuple[dict, dict]:
     """Fraction of the FP32 model's jets that have a matching jet, with an event-bootstrap error."""
     import numpy as np
@@ -233,17 +263,36 @@ def jet_matching(args, variants) -> tuple[dict, dict]:
 
 # ----------------------------------------------------------------------------- tables
 def markdown(report) -> str:
-    sizes, system = report["config"]["batch_sizes"], report["system"]
+    sizes, system, truth = report["config"]["batch_sizes"], report["system"], bool(report.get("truth"))
+    if report.get("timing_only"):
+        lines = [f"**{report['label']}** ({system['gpu']}, PyTorch {system['pytorch']}, "
+                 f"FlashAttention {system['flash_attn']}), timing only" + (" SMOKE TEST" if report["smoke_test"] else ""), "",
+                 "| Rest of model in | " + " | ".join(f"Events/s, batch {b}" for b in sizes) + " | Output error vs FP32 |",
+                 "|" + "---|" * (len(sizes) + 2)]
+        for row in report["rows"]:
+            timing, error = row["events_per_s"], row["output_error_vs_fp32"]
+            cells = [f"{timing[str(b)]['mean']:.1f}" if timing else "failed" for b in sizes]
+            cells.append(f"{error['value']:.4f}" if error else "failed")
+            lines.append(f"| {row['rest_of_model']} | " + " | ".join(cells) + " |")
+        return "\n".join(lines) + "\n"
     lines = [f"**{report['label']}** ({system['gpu']}, PyTorch {system['pytorch']}, "
              f"FlashAttention {system['flash_attn']})" + (" SMOKE TEST" if report["smoke_test"] else ""), "",
              "| Rest of model in | " + " | ".join(f"Events/s, batch {b}" for b in sizes)
-             + " | Output error vs FP32 | Jets matching FP32 |", "|" + "---|" * (len(sizes) + 3)]
+             + " | Output error vs FP32 | Jets matching " + ("ground truth | Difference to FP32 |" if truth else "FP32 |"),
+             "|" + "---|" * (len(sizes) + 3 + truth)]
     for row in report["rows"]:
-        timing, error, jets = row["events_per_s"], row["output_error_vs_fp32"], row["jets_matching_fp32"]
+        timing, error, jets = row["events_per_s"], row["output_error_vs_fp32"], row["jets_matching_truth" if truth else "jets_matching_fp32"]
         cells = [f"{timing[str(b)]['mean']:.1f}" if timing else "failed" for b in sizes]
         cells.append(f"{error['value']:.4f}" if error else "failed")
-        cells.append(f"{100 * jets['value']:.1f} ± {100 * jets['error']:.1f}%" if jets else "failed")
+        digits = 2 if truth else 1
+        cells.append(f"{100 * jets['value']:.{digits}f} ± {100 * jets['error']:.{digits}f}%" if jets else "failed")
+        if truth:
+            cells.append(f"{100 * jets['minus_fp32']:+.2f} ± {100 * jets['minus_fp32_error']:.2f}%" if jets else "failed")
         lines.append(f"| {row['rest_of_model']} | " + " | ".join(cells) + " |")
+    if truth and report["fp32_reference"]:
+        jets = report["fp32_reference"]
+        lines += ["", f"FP32 reference (memory-efficient attention): {100 * jets['value']:.2f} ± {100 * jets['error']:.2f}% "
+                      f"of the {report['truth']} matched. Differences: same events, bootstrap over events."]
     return "\n".join(lines) + "\n"
 
 
@@ -252,14 +301,14 @@ def log(message) -> None:
 
 
 def load_config(path: Path) -> None:
-    """Replace the built-in table: {model, attention, dataset, split, rows: [[name, variant]], config}."""
-    global MODEL, ATTENTION, DATASET, SPLIT, ROWS, CONFIG
+    """Replace the built-in table: {model, attention, dataset, split, rows: [[name, variant]], config[, truth]}."""
+    global MODEL, ATTENTION, DATASET, SPLIT, ROWS, CONFIG, TRUTH
     spec = json.loads(path.read_text())
     unknown = set(spec["config"]) ^ set(CONFIG)
     if unknown:
         raise SystemExit(f"{path}: missing or unknown settings {sorted(unknown)}")
     MODEL, ATTENTION, DATASET, SPLIT = (spec[k] for k in ("model", "attention", "dataset", "split"))
-    ROWS, CONFIG = [tuple(r) for r in spec["rows"]], spec["config"]
+    ROWS, CONFIG, TRUTH = [tuple(r) for r in spec["rows"]], spec["config"], spec.get("truth")
 
 
 def run(args) -> int:
@@ -289,8 +338,10 @@ def run(args) -> int:
     rows = ROWS + (ENC32_ROWS if args.enc32 else [])
     report = {"schema": SCHEMA, "label": args.label or system["gpu"],
               "created_utc": datetime.now(timezone.utc).isoformat(), "smoke_test": args.smoke,
+              "timing_only": args.timing_only,
               "model": MODEL, "attention": ATTENTION,
-              "dataset": DATASET, "split": SPLIT, "config": cfg, "model_files_sha256": hashes,
+              "dataset": DATASET, "split": SPLIT, "truth": TRUTH, "fp32_reference": None,
+              "config": cfg, "model_files_sha256": hashes,
               "code": code, "system": system, "events_sha256": {}, "jets": None, "rows": []}
     timings, errors, predicted = {}, {v: {} for _, v in rows}, []
     log(f"{report['label']}: {system['gpu']}, {len(rows)} rows -> {args.outdir}")
@@ -303,7 +354,7 @@ def run(args) -> int:
             errors[variant]["timing"] = f"{type(e).__name__}: {e}"
             log(f"FAILED   {errors[variant]['timing']}")
     reference_error = None
-    for name, variant in [("FP32 reference", REFERENCE), *rows]:
+    for name, variant in [] if args.timing_only else [("FP32 reference", REFERENCE), *rows]:
         if reference_error:
             errors[variant]["physics"] = reference_error
             continue
@@ -320,7 +371,8 @@ def run(args) -> int:
                 errors[variant]["physics"] = str(e)
     jets = {}
     if predicted:
-        jets, report["jets"] = jet_matching(args, predicted)
+        jets, report["jets"] = truth_matching(args, cfg, predicted) if TRUTH else jet_matching(args, predicted)
+        report["fp32_reference"] = jets.pop(REFERENCE, None)
         report["events_sha256"]["physics"] = report["jets"].pop("events_sha256")
     from benchmark_variants import get_variant
     for name, variant in rows:
@@ -329,7 +381,7 @@ def run(args) -> int:
             "rest_of_model": name, "attention_kernel": get_variant(variant).attention.kernel_dtype,
             "variant": variant, "events_per_s": t and t["events_per_s"],
             "output_error_vs_fp32": t and t["output_error"],
-            "jets_matching_fp32": jets.get(variant), "errors": errors[variant] or None})
+            "jets_matching_truth" if TRUTH else "jets_matching_fp32": jets.get(variant), "errors": errors[variant] or None})
     counts = {"timing": cfg["timing_events"], "physics": cfg["physics_events"]}
     report["same_events_as_leonardo"] = {  # None: no known fingerprint (smoke test).
         k: (h == EXPECTED_EVENTS[counts[k]] if counts[k] in EXPECTED_EVENTS and hashes == EXPECTED_FILES else None)
@@ -387,6 +439,7 @@ def main() -> int:
                    help="Add four rows with the input encoder and residual stream in FP32")
     r.add_argument("--config", type=Path, help="JSON file with the model, rows and settings to use instead")
     r.add_argument("--smoke", action="store_true", help="Few events: tests the installation, not a measurement")
+    r.add_argument("--timing-only", action="store_true", help="Skip the physics: no jet column")
     r.add_argument("--allow-different-inputs", action="store_true", help="Accept other model files")
     c = sub.add_parser("compare", help="Tables of several precision_table.json files")
     c.add_argument("files", type=Path, nargs="+")

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run one experiment as described by its config.yaml (started by run_experiment.sh).
 
-    run_experiment.py PLATFORM EXPERIMENT --repo REPO [--smoke] [--dry-run] [--outdir DIR]
+    run_experiment.py PLATFORM EXPERIMENT --repo REPO [--smoke] [--dry-run] [--outdir DIR] [--timing-only]
 
 Results go to REPO/benchmark_results/<experiment>/<platform>/<time>/, together with the
 config.yaml that was used and run.json (variants, commands, code version). Variants whose
@@ -9,6 +9,7 @@ kernel fails its check on this GPU are skipped, with a warning and the reason in
 --smoke    a few events only, to test the setup.
 --dry-run  print the variants and commands; needs no GPU.
 --outdir   use this folder; continues an interrupted precision study (graph1, graph2).
+--timing-only  skip the physics (jets); speed and output error vs FP32 are still measured.
 """
 from __future__ import annotations
 
@@ -105,6 +106,7 @@ def main() -> int:
     p.add_argument("--smoke", action="store_true")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--outdir", type=Path)
+    p.add_argument("--timing-only", action="store_true", help="skip the physics (jets)")
     p.add_argument("--rows", nargs="+", metavar="PRECISION",
                    help="graphs 1 and 2: only these model_precisions, e.g. fp16_model bf16_model")
     args = p.parse_args()
@@ -138,6 +140,9 @@ def main() -> int:
     if len(set(variants)) != len(variants) or not variants:
         raise SystemExit(f"config.yaml: empty or repeated variants: {variants}")
 
+    truth = cfg.get("truth")  # physics against this truth collection instead of the FP32 model
+    if truth not in (None, "genjets", "targetjets") or (truth and study == "input_length"):
+        raise SystemExit(f"config.yaml: truth {truth!r} is not possible for a study of type {study}")
     paths = {k: Path(os.path.expandvars(machine[k])) for k in ("data_dir", "runs_dir")}
     run_dir = paths["runs_dir"] / cfg["model_run"]
     checkpoint, kwargs = run_dir / "checkpoints/best.pth", run_dir / "model_kwargs.pkl"
@@ -161,10 +166,12 @@ def main() -> int:
         if study == "precision_study":
             files["precision_table_config.json"] = {
                 "model": cfg["title"], "attention": " / ".join(cfg["attention"].values()), "dataset": cfg["dataset"],
-                "split": cfg["split"], "rows": [r for r in rows if r[1] in variants], "config": settings}
+                "split": cfg["split"], "rows": [r for r in rows if r[1] in variants], "config": settings,
+                **({"truth": truth} if truth else {})}
             commands.append([*python, BENCH / "precision_table.py", "run", "--run-dir", run_dir,
                              "--data-dir", paths["data_dir"], "--outdir", out, "--label", machine["label"],
-                             "--config", out / "precision_table_config.json", *(["--smoke"] if args.smoke else [])])
+                             "--config", out / "precision_table_config.json", *(["--smoke"] if args.smoke else []),
+                             *(["--timing-only"] if args.timing_only else [])])
         elif study == "input_length":
             commands.append([*python, BENCH / "tuning/input_size/real_event_sizes.py", *model,
                              "--scan-per-shard", s["scan_events"], "--num-points", s["num_points"],
@@ -181,8 +188,9 @@ def main() -> int:
             commands.append([*python, BENCH / "benchmark.py", *common, "--num-events", s["num_events"],
                              "--batch-sizes", *settings["batch_sizes"], "--repeats", s["repeats"], "--timing", *settings["timing"],
                              "--warmup-iters", s["warmup_iters"], "--warmup-seq-len", s["warmup_seq_len"], "--pdf"])
-            if physics["enabled"]:
-                commands.append([*python, BENCH / "benchmark_physics.py", *common,
+            if physics["enabled"] and not args.timing_only:
+                script = [BENCH / "benchmark_physics_truth.py", "--truth", truth] if truth else [BENCH / "benchmark_physics.py"]
+                commands.append([*python, *script, *common,
                                  "--num-events", physics["num_events"], "--batch-size", physics["batch_size"]])
         return [[str(x) for x in c] for c in commands], files
 
@@ -211,6 +219,7 @@ def main() -> int:
         "smoke_test": args.smoke, "started": datetime.now().isoformat(timespec="seconds"),
         "code": os.environ.get("MLPF_BENCH_COMMIT"), "variants": variants, "skipped": skipped,
         "settings": settings,
+        "placement": json.loads(os.environ.get("MLPF_PLACEMENT") or "null"),  # run_experiment.sh
         "commands": commands}, indent=2) + "\n")
     for c in commands:
         subprocess.run(c, check=True)

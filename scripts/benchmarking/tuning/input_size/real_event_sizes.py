@@ -77,9 +77,12 @@ def event_source(args, shard):
     from mlpf.model.full_view import materialize_full_example
     with args.model_kwargs.open("rb") as f:
         raw = pickle.load(f)  # trusted model file, as in benchmark_worker.load_config_and_state
-    kinds = tuple(MLPFConfig.model_validate(raw if isinstance(raw, dict) else raw.model_dump()).full_elements)
-    print(f"{args.dataset} {args.split}: input elements {kinds}", flush=True)
+    config = MLPFConfig.model_validate(raw if isinstance(raw, dict) else raw.model_dump())
     source = tfds.builder(args.dataset, data_dir=str(args.data_dir)).as_data_source(split=args.split)
+    if not config.uses_full_datasets():  # *_pf datasets store the model input as X
+        return source, lambda e: int(np.asarray(e["X"]).shape[0]), lambda e: e["X"]
+    kinds = tuple(config.full_elements)
+    print(f"{args.dataset} {args.split}: input elements {kinds}", flush=True)
     return (source, lambda e: sum(len(e[f"X_{kind}"]) for kind in kinds),
             lambda e: materialize_full_example(e, kinds)["X"])
 

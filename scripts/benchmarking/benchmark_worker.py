@@ -232,10 +232,32 @@ def build_model(config: Any, state: dict, variant: Variant, device: torch.device
                 module.float()  # Restored below from the checkpoint: the cast lost precision.
             model.load_state_dict(safe_state, strict=not partial)
             cast_layer_inputs(model)
+    if getattr(model, "input_normalization", None) is not None:
+        fix_input_normalization(model, cfg, device)
     for module in fp32_modules(model, variant).values():
         run_in_fp32(module)
     verify_fp32_parameters(model, variant)
     return model.eval()
+
+
+def fix_input_normalization(model: torch.nn.Module, config, device: torch.device) -> None:
+    """Normalize every event with the statistics of the model's only dataset, always in FP32.
+
+    MLPF expects the dataset of each event as source_id; the benchmark has one dataset. The tables
+    are rebuilt because a full cast has already rounded them.
+    """
+    from mlpf.conf import SOURCE_IDS
+    from mlpf.model.input_normalization import InputNormalization
+    versions = config.dataset_versions()
+    if len(versions) != 1 or getattr(model, "feature_bag", None) is not None:
+        raise ValueError(f"Input normalization needs exactly one dataset and no feature bag, got {versions}")
+    source = SOURCE_IDS[next(iter(versions))]
+    norm = InputNormalization(model.raw_input_dim, versions).to(device)
+
+    def forward(x, source_id=None):
+        return InputNormalization.forward(norm, x, torch.full((x.shape[0],), source, device=x.device))
+    norm.forward = forward
+    model.input_normalization = norm.eval()
 
 
 def cast_layer_inputs(model: torch.nn.Module) -> None:
@@ -267,6 +289,8 @@ def verify_fp32_parameters(model: torch.nn.Module, variant) -> dict:
     """Fail if any weight or buffer is not in the variant's storage dtype (FP32 unless *_model)."""
     dtype, autocast = model_precision(variant)
     kept = tuple(f"{path}." for path in fp32_modules(model, variant))
+    if getattr(model, "input_normalization", None) is not None:
+        kept += ("input_normalization.",)
 
     def expected_for(name):
         return torch.float32 if autocast or name.startswith(kept) else dtype

@@ -45,11 +45,31 @@ if SM=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null); t
     [[ "$SM" == 90 && -d envs/fa3_wheel ]] && KERNELS="$KERNELS:$REPO/envs/fa3_wheel"
 fi
 
+# Where the job runs: its cores, the cores attached to its GPU, and their NUMA node. On Arrhenius the
+# process and its memory are bound to the GPU's superchip (with --gres-flags=enforce-binding in the job).
+NUMA=()
+CPUS=$(awk '/^Cpus_allowed_list/{print $2}' /proc/self/status)
+FIRST=${CPUS%%[-,]*}
+NODE=$(basename "$(ls -d /sys/devices/system/cpu/cpu$FIRST/node[0-9]* 2>/dev/null | head -n1)" 2>/dev/null); NODE=${NODE#node}
+NODE_CPUS=$([[ -n "$NODE" ]] && cat /sys/devices/system/node/node$NODE/cpulist || true)
+GPU="GPU${CUDA_VISIBLE_DEVICES:-0}"; GPU="${GPU%%,*}"; [[ "$GPU" =~ ^GPU[0-9]+$ ]] || GPU=GPU0   # GPU0 inside a Slurm job
+GPU_CPUS=$(nvidia-smi topo -m 2>/dev/null | awk -v g="$GPU" '$1==g{for (i=2; i<=NF; i++) if ($i ~ /^[0-9]+([-,][0-9]+)*$/) {print $i; exit}}' || true)
+MEMBIND=none
+if [[ "$PLATFORM" == arrhenius_gh200 ]]; then
+    if [[ -n "$NODE" && "$CPUS" == "$NODE_CPUS" && "$CPUS" == "$GPU_CPUS" ]] && command -v numactl > /dev/null; then
+        NUMA=(numactl --cpunodebind="$NODE" --membind="$NODE"); MEMBIND="$NODE"
+    else
+        echo "WARNING: not bound to one superchip: cores $CPUS, GPU cores ${GPU_CPUS:-?}, NUMA node ${NODE:-?} ($NODE_CPUS)" >&2
+    fi
+fi
+export MLPF_PLACEMENT="{\"host\": \"$(hostname -s)\", \"cpus\": \"$CPUS\", \"gpu_cpus\": \"${GPU_CPUS:-unknown}\", \"numa_node\": \"${NODE:-unknown}\", \"numa_node_cpus\": \"${NODE_CPUS:-unknown}\", \"membind\": \"$MEMBIND\"}"
+echo "Placement: $MLPF_PLACEMENT"
+
 CODE=$(mktemp -d "$TMP/mlpf_code_${SLURM_JOB_ID:-local}_XXXX"); trap 'rm -rf "$CODE"' EXIT
 mkdir -p "$CODE/scripts"
 cp -r mlpf particleflow_spec.yaml "$CODE/"
 cp -r scripts/benchmarking "$CODE/scripts/"
 export PYTHONPATH="$CODE:$CODE/scripts/benchmarking$KERNELS"
 cd "$CODE"
-"$PY" -u scripts/benchmarking/shared/run_experiment.py "$PLATFORM" "$EXPERIMENT" --repo "$REPO" "$@"
+"${NUMA[@]}" "$PY" -u scripts/benchmarking/shared/run_experiment.py "$PLATFORM" "$EXPERIMENT" --repo "$REPO" "$@"
 echo "Done $(date)"

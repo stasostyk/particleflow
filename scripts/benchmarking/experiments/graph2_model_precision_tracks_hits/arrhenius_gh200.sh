@@ -10,6 +10,7 @@
 #SBATCH --ntasks-per-node=1
 #SBATCH --cpus-per-task=72  # the whole superchip: no other job shares its CPU
 #SBATCH --gres=gpu:1
+#SBATCH --gres-flags=enforce-binding  # only the cores of the GPU's superchip
 #SBATCH --mem=64G
 #SBATCH --output=logs_slurm/log_%x_%j.out
 #SBATCH --error=logs_slurm/log_%x_%j.err
