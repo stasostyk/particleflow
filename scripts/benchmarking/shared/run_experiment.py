@@ -41,8 +41,9 @@ SETTINGS = {"precision_study": {"batch_sizes", "timing_events", "repeats", "phys
                                 "physics_batch_size", "warmup_iters", "warmup_seq_len", "pad_bin_size", "compile"},
             "input_length": {"scan_events", "num_points", "events_per_point", "calibration_events",
                              "repeats", "pad_bin_size", "compile"},
-            "batch_sizes": {"batch_sizes", "num_events", "repeats", "warmup_iters", "warmup_seq_len",
-                            "pad_bin_size", "compile", "timing", "physics"}}
+            "batch_sizes": {"batch_sizes", "num_events", "batches_per_size", "repeats", "warmup_iters",
+                            "warmup_seq_len", "pad_bin_size", "compile", "timing", "physics"}}
+OPTIONAL = {"batch_sizes": {"batches_per_size": None}}  # settings a config.yaml may leave out
 
 
 def merge(base: dict, changes: dict) -> dict:
@@ -118,7 +119,7 @@ def main() -> int:
     study = cfg["study"]
     if cfg["reference"] != REFERENCE_NAME:
         raise SystemExit(f"config.yaml: the only supported reference is {REFERENCE_NAME}")
-    settings = merge(cfg["settings"], (cfg.get("platform_settings") or {}).get(args.platform))
+    settings = merge({**OPTIONAL.get(study, {}), **cfg["settings"]}, (cfg.get("platform_settings") or {}).get(args.platform))
     if set(settings) != SETTINGS[study]:
         raise SystemExit(f"config.yaml: missing or unknown settings {sorted(set(settings) ^ SETTINGS[study])}")
     if args.smoke:
@@ -186,7 +187,9 @@ def main() -> int:
                       "--compile-dynamic", "true", *compiled,
                       "--variants", *variants]
             commands.append([*python, BENCH / "benchmark.py", *common, "--num-events", s["num_events"],
-                             "--batch-sizes", *settings["batch_sizes"], "--repeats", s["repeats"], "--timing", *settings["timing"],
+                             "--batch-sizes", *settings["batch_sizes"], "--repeats", s["repeats"],
+                             *(["--batches-per-size", settings["batches_per_size"]] if settings["batches_per_size"] else []),
+                             "--timing", *settings["timing"],
                              "--warmup-iters", s["warmup_iters"], "--warmup-seq-len", s["warmup_seq_len"], "--pdf"])
             if physics["enabled"] and not args.timing_only:
                 script = [BENCH / "benchmark_physics_truth.py", "--truth", truth] if truth else [BENCH / "benchmark_physics.py"]

@@ -1549,8 +1549,12 @@ def run_job(job: dict[str, Any], variant_name: str, output: Path):
         try:
             for b in settings["batch_sizes"]:
                 print(f"[WORKER] {variant_name} B={b} | benchmarking", flush=True)
+                # --batches-per-size: the same number of batches at every batch size, so small batch
+                # sizes time the first events only. Event IDs stay those of the full list.
+                per_size = settings.get("batches_per_size")
+                timed = events[:per_size * b] if per_size else events
                 batches = host_batches(
-                    make_batches(events, b, multiple, settings["fixed_seq_len"],
+                    make_batches(timed, b, multiple, settings["fixed_seq_len"],
                                  settings.get("batch_order", "sequential")),
                     variant, pinned)
                 valid_tokens = sum(int(mask.sum()) for _, mask, _ in batches)

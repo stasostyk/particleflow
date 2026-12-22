@@ -25,7 +25,7 @@ model_precisions:               # row name: precision of the rest of the model
 
 settings:
   batch_sizes: [1, 16, 64]
-  timing_events: 8192           # of the 8192 test events; a power of two, so every batch is full
+  timing_events: 2048           # of the 8192 test events; a power of two, so every batch is full
   repeats: 3
   physics_events: 2500          # events of the jet comparison with FP32
   physics_batch_size: 16

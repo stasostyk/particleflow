@@ -33,8 +33,16 @@ dataset (about 10 GB), on a node with internet access. Repeating the command res
 earlier download of 2500 events is completed by adding the missing shards.
 
 In graphs 1-6 the timed event counts are powers of two, so every timed batch is full: 8192 events
-(graphs 1 and 5), 1024 (graph 6) or 512 (graph 2); the input-length graphs 3 and 4 choose 128 events
-per size bin from 8192 scanned ones. The valid-truth graphs 7-9 are about correctness, not speed,
+(graph 5), 2048 (graph 1), 1024 (graph 6) or 512 (graph 2); the input-length graphs 3 and 4 choose 128 events
+per size bin from 8192 scanned ones. Graphs 5 and 6 time the same number of batches at every batch
+size (`batches_per_size`): batch size B uses the first N*B events, with N = 32 for graph 5 (32 events
+at B=1, all 8192 at B=256) and N = 64 for graph 6 (64 events at B=1, all 1024 at B=16).
+Every variant uses the same events at a batch size, so speedups are unaffected; the three runs also
+use the same events, so the error bars do not include how typical those events are. From the Dec 21
+runs: graph 5's small events take about the same time whatever their size (within 1%), while graph
+6's events fill the GPU, so their time grows with their size: its points at batch 1, 2, 4, 8 and 16
+can be off by about 8%, 5.5%, 4%, 2.5% and 2% from the throughput of all events.
+The valid-truth graphs 7-9 are about correctness, not speed,
 and keep 2500 events. The jet comparisons (physics) use the first 2500 events in every graph.
 
 ```

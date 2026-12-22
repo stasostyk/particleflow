@@ -37,6 +37,7 @@ attention:
 settings:
   batch_sizes: [1, 2, 4, 8, 16]
   num_events: 1024              # of the 8192 test events; a power of two, so every batch is full
+  batches_per_size: 64          # batch size B times the first 64*B events: 64 events at B=1, all 1024 at B=16
   repeats: 3
   timing: [model, full]         # model: forward pass only; full: also batching and copies to/from the GPU
   warmup_iters: 3

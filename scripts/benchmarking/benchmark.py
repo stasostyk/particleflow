@@ -36,6 +36,9 @@ def parse_args():
     p.add_argument("--batch-sizes", type=int, nargs="+", default=[1, 2, 4, 8])
     p.add_argument("--num-events", type=int, default=64)
     p.add_argument("--repeats", type=int, default=20)
+    p.add_argument("--batches-per-size", type=int, default=None,
+                   help="Time only the first N*B events at batch size B (at most --num-events): the same number "
+                        "of batches at every batch size. Default: all --num-events at every batch size")
     p.add_argument("--warmup-iters", type=int, default=5)
     p.add_argument("--warmup-seq-len", type=int, default=256)
     p.add_argument("--pad-bin-size", type=int, default=0)
@@ -90,6 +93,7 @@ def parse_args():
             or any(b <= 0 for b in args.batch_sizes)
             or args.num_events < max(args.batch_sizes)
             or args.repeats < 1 or args.warmup_iters < 1
+            or (args.batches_per_size is not None and args.batches_per_size < 1)
             or args.pad_bin_size < 0 or args.warmup_seq_len < 3
             or args.baseline_cache_clear_every < 0 or args.baseline_memory_log_every < 0
             or (args.fixed_seq_len is not None and args.fixed_seq_len <= 0)
@@ -313,6 +317,7 @@ def main():
         "split": args.split,
         "batch_sizes": args.batch_sizes,
         "num_events": args.num_events,
+        "batches_per_size": args.batches_per_size,
         "repeats": args.repeats,
         "timing": args.timing,
         "warmup_iters": args.warmup_iters,
